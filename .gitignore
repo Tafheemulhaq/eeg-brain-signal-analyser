@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+*.pyc
+data/
+*.edf
+*.gdf
+*.zip
+*.part
+models/*.joblib
+.pytest_cache/
