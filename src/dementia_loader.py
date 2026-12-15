@@ -25,6 +25,7 @@ from src.config import (
 )
 from src.dementia_features import (
     extract_dementia_features,
+    get_dementia_feature_names,
     is_clean_dementia_window,
     preprocess_dementia_window,
 )
@@ -164,9 +165,11 @@ def process_dementia_subject(
         )
         if is_clean:
             feats.append(
-                extract_dementia_features(filtered, fs=DEMENTIA_TARGET_FS).astype(
-                    np.float32
-                )
+                extract_dementia_features(
+                    filtered,
+                    fs=DEMENTIA_TARGET_FS,
+                    ch_names=DEMENTIA_CHANNELS_10_20,
+                ).astype(np.float32)
             )
             if capture_clip_windows > 0 and len(raw_clips_256) < capture_clip_windows:
                 raw_256 = resample_window(
@@ -180,13 +183,14 @@ def process_dementia_subject(
     gc.collect()
 
     if not feats:
-        # Graceful fallback if every window exceeded strict PTP threshold
         fallback_candidates.sort(key=lambda item: item[0])
         for _, filtered, chunk_uv in fallback_candidates[: min(15, len(fallback_candidates))]:
             feats.append(
-                extract_dementia_features(filtered, fs=DEMENTIA_TARGET_FS).astype(
-                    np.float32
-                )
+                extract_dementia_features(
+                    filtered,
+                    fs=DEMENTIA_TARGET_FS,
+                    ch_names=DEMENTIA_CHANNELS_10_20,
+                ).astype(np.float32)
             )
             if capture_clip_windows > 0 and len(raw_clips_256) < capture_clip_windows:
                 raw_256 = resample_window(
@@ -196,6 +200,9 @@ def process_dementia_subject(
 
     x_feat = np.stack(feats, axis=0).astype(np.float32)
     label_val = DEMENTIA_MULTICLASS_GROUPS.get(group, -1)
+    feature_names = get_dementia_feature_names(
+        len(DEMENTIA_CHANNELS_10_20), ch_names=DEMENTIA_CHANNELS_10_20
+    )
 
     processed_dir = Path(processed_dir)
     processed_dir.mkdir(parents=True, exist_ok=True)
@@ -208,6 +215,7 @@ def process_dementia_subject(
         mmse=np.array(mmse, dtype=np.float64),
         subject_id=np.array(subject_id),
         ch_names=np.array(DEMENTIA_CHANNELS_10_20),
+        feature_names=np.array(feature_names),
         n_total_windows=np.array(n_total_windows, dtype=np.int64),
         n_kept_windows=np.array(len(feats), dtype=np.int64),
     )
@@ -252,25 +260,31 @@ def preprocess_dementia_subjects(
             "Run main.py --task dementia --download first."
         )
 
-    # Pick one AD and one CN subject from the tail (matching held-out split) for live_clips.npz
-    ad_clip_pid = next(
-        (r["participant_id"] for r, _ in reversed(available) if r["Group"] == "A"),
-        None,
-    )
+    # Pick one CN, one AD, and (if multiclass) one FTD subject from tail for live_clips.npz
     cn_clip_pid = next(
         (r["participant_id"] for r, _ in reversed(available) if r["Group"] == "C"),
         None,
     )
+    ad_clip_pid = next(
+        (r["participant_id"] for r, _ in reversed(available) if r["Group"] == "A"),
+        None,
+    )
+    ftd_clip_pid = next(
+        (r["participant_id"] for r, _ in reversed(available) if r["Group"] == "F"),
+        None,
+    )
+    clip_targets = {pid for pid in (cn_clip_pid, ad_clip_pid, ftd_clip_pid) if pid}
 
     saved_paths: list[Path] = []
-    ad_clip: np.ndarray | None = None
     cn_clip: np.ndarray | None = None
+    ad_clip: np.ndarray | None = None
+    ftd_clip: np.ndarray | None = None
 
     for row, set_path in available:
         pid = row["participant_id"]
         group = row["Group"]
         mmse = _parse_mmse(row["MMSE"])
-        want_clip = 30 if pid in {ad_clip_pid, cn_clip_pid} else 0
+        want_clip = 30 if pid in clip_targets else 0
         out_path, clip_arr = process_dementia_subject(
             subject_id=pid,
             group=group,
@@ -281,24 +295,29 @@ def preprocess_dementia_subjects(
             capture_clip_windows=want_clip,
         )
         saved_paths.append(out_path)
-        if pid == ad_clip_pid and clip_arr is not None:
-            ad_clip = clip_arr
         if pid == cn_clip_pid and clip_arr is not None:
             cn_clip = clip_arr
+        if pid == ad_clip_pid and clip_arr is not None:
+            ad_clip = clip_arr
+        if pid == ftd_clip_pid and clip_arr is not None:
+            ftd_clip = clip_arr
 
-    if ad_clip is not None or cn_clip is not None:
+    if cn_clip is not None or ad_clip is not None or ftd_clip is not None:
         live_clips_path = Path(live_clips_path)
         live_clips_path.parent.mkdir(parents=True, exist_ok=True)
         clip_payload: dict[str, np.ndarray] = {
             "fs": np.array(DEMENTIA_TARGET_FS, dtype=np.float64),
             "ch_names": np.array(DEMENTIA_CHANNELS_10_20),
         }
-        if ad_clip is not None:
-            clip_payload["ad_X"] = ad_clip
-            clip_payload["ad_subject_id"] = np.array(ad_clip_pid or "sub-ad")
         if cn_clip is not None:
             clip_payload["cn_X"] = cn_clip
             clip_payload["cn_subject_id"] = np.array(cn_clip_pid or "sub-cn")
+        if ad_clip is not None:
+            clip_payload["ad_X"] = ad_clip
+            clip_payload["ad_subject_id"] = np.array(ad_clip_pid or "sub-ad")
+        if ftd_clip is not None:
+            clip_payload["ftd_X"] = ftd_clip
+            clip_payload["ftd_subject_id"] = np.array(ftd_clip_pid or "sub-ftd")
         np.savez_compressed(live_clips_path, **clip_payload)
 
     return saved_paths
@@ -313,9 +332,7 @@ def load_dementia_dataset(
         raise ValueError(f"Unsupported mode '{mode}'. Choose 'binary' or 'multiclass'.")
 
     group_map = DEMENTIA_BINARY_GROUPS if mode == "binary" else DEMENTIA_MULTICLASS_GROUPS
-    class_names = (
-        ["CN", "AD"] if mode == "binary" else ["CN", "FTD", "AD"]
-    )
+    class_names = ["CN", "AD"] if mode == "binary" else ["CN", "AD", "FTD"]
 
     processed_dir = Path(processed_dir)
     npz_files = sorted(processed_dir.glob("sub-*.npz"))
@@ -333,6 +350,7 @@ def load_dementia_dataset(
     subject_groups: list[str] = []
     subject_mmse: list[float] = []
     ch_names = list(DEMENTIA_CHANNELS_10_20)
+    feature_names: list[str] | None = None
 
     for npz_path in npz_files:
         with np.load(npz_path, allow_pickle=False) as data:
@@ -345,6 +363,8 @@ def load_dementia_dataset(
             mmse = float(data["mmse"]) if "mmse" in data else float("nan")
             if "ch_names" in data:
                 ch_names = [str(c) for c in data["ch_names"]]
+            if "feature_names" in data and feature_names is None:
+                feature_names = [str(f) for f in data["feature_names"]]
 
         n_win = len(x_sub)
         xs.append(x_sub)
@@ -358,6 +378,9 @@ def load_dementia_dataset(
     if not xs:
         raise RuntimeError(f"No subjects matching mode='{mode}' found in {processed_dir}.")
 
+    if feature_names is None:
+        feature_names = get_dementia_feature_names(len(ch_names), ch_names=ch_names)
+
     return {
         "X_feat": np.vstack(xs),
         "y": np.concatenate(ys),
@@ -367,6 +390,7 @@ def load_dementia_dataset(
         "subject_groups": subject_groups,
         "subject_mmse": np.array(subject_mmse, dtype=np.float64),
         "ch_names": ch_names,
+        "feature_names": feature_names,
         "class_names": class_names,
         "mode": mode,
     }
