@@ -1,4 +1,4 @@
-"""CLI entry point for EEG seizure screening pipeline."""
+"""CLI entry point for EEG seizure & resting-state dementia pipelines."""
 
 from __future__ import annotations
 
@@ -7,17 +7,25 @@ import sys
 
 import numpy as np
 
+from scripts.download_dementia import download_on004504
 from scripts.generate_sample_data import (
     generate_sample_dataset,
+    generate_synthetic_dementia_window,
     generate_synthetic_window,
 )
 from src.config import (
     ALL_SUBJECTS,
     DEFAULT_MODEL_PATH,
+    DEMENTIA_LIVE_CLIPS_PATH,
+    DEMENTIA_MODEL_PATH,
+    DEMENTIA_NOTCH_FREQ,
+    DEMENTIA_PROCESSED_DIR,
+    DEMENTIA_TARGET_FS,
     NATIVE_FS,
     NOTCH_FREQ,
     PROCESSED_DIR,
     RAW_CHBMIT_DIR,
+    RAW_ON004504_DIR,
     RECOMMENDED_THRESHOLD,
     TEST_SUBJECTS,
     TRAIN_SUBJECTS,
@@ -26,6 +34,18 @@ from src.config import (
 from src.data_loader import (
     load_processed_subject_details,
     preprocess_subjects,
+)
+from src.dementia_inference import (
+    classify_dementia_probability,
+    clear_dementia_model_cache,
+    load_dementia_model_bundle,
+    predict_dementia_window,
+)
+from src.dementia_loader import preprocess_dementia_subjects
+from src.dementia_model import (
+    evaluate_dementia_model,
+    run_dementia_cv,
+    train_dementia_model,
 )
 from src.inference import (
     StreamingSeizureDetector,
@@ -40,50 +60,78 @@ def _build_parser() -> argparse.ArgumentParser:
         description="EEG Based Brain Activity Analysis Using Artificial Intelligence"
     )
     parser.add_argument(
+        "--task",
+        choices=["seizure", "dementia"],
+        default="seizure",
+        help="Pipeline task: 'seizure' (CHB-MIT, default) or 'dementia' (NEMAR on004504).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["binary", "multiclass"],
+        default="binary",
+        help="Dementia classification mode: binary (AD vs CN) or multiclass (AD/FTD/CN).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional subject count limit for dementia download/preprocess.",
+    )
+    parser.add_argument(
+        "--download",
+        action="store_true",
+        help="Download dataset for the selected task (dementia on004504).",
+    )
+    parser.add_argument(
         "--generate-sample",
         action="store_true",
-        help="Generate synthetic processed .npz data for smoke testing.",
+        help="Generate synthetic processed .npz data for seizure smoke testing.",
     )
     parser.add_argument(
         "--preprocess",
         action="store_true",
-        help="Stream-preprocess raw CHB-MIT EDF recordings into compact feature matrices.",
+        help="Stream-preprocess raw recordings into compact feature matrices.",
     )
     parser.add_argument(
         "--train",
         action="store_true",
-        help="Train calibrated Random Forest on 4 training subjects (chb01-chb05).",
+        help="Train model for the selected task.",
     )
     parser.add_argument(
         "--evaluate",
         action="store_true",
-        help="Evaluate trained model on continuous held-out test subject (chb08).",
+        help="Evaluate trained model on held-out test subject(s).",
+    )
+    parser.add_argument(
+        "--cv",
+        action="store_true",
+        help="Run 5-fold StratifiedGroupKFold subject-level CV (dementia task).",
     )
     parser.add_argument(
         "--loso",
         action="store_true",
-        help="Run 5-subject Leave-One-Subject-Out (LOSO) continuous cross-validation.",
+        help="Run Leave-One-Subject-Out continuous/subject-level cross-validation.",
     )
     parser.add_argument(
         "--simulate-live",
         action="store_true",
-        help="Stream real raw EEG waveforms from chb08.npz live clip through predict_window().",
+        help="Stream raw EEG windows through the live prediction pipeline.",
     )
     parser.add_argument(
         "--synthetic",
         action="store_true",
-        help="Force --simulate-live to use synthetic EEG windows instead of chb08.npz.",
+        help="Force --simulate-live to use synthetic EEG waveforms.",
     )
     parser.add_argument(
         "--notch-freq",
         type=float,
-        default=NOTCH_FREQ,
-        help="Mains notch filter frequency in Hz (60.0 for CHB-MIT, 50.0 for 50 Hz regions).",
+        default=None,
+        help="Mains notch frequency in Hz (default: 60 Hz for seizure, 50 Hz for dementia).",
     )
     return parser
 
 
-def _run_evaluate() -> None:
+def _run_seizure_evaluate() -> None:
     metrics = evaluate_model(
         test_subjects=TEST_SUBJECTS,
         processed_dir=PROCESSED_DIR,
@@ -138,7 +186,7 @@ def _run_evaluate() -> None:
     )
 
 
-def _run_loso() -> None:
+def _run_seizure_loso() -> None:
     report = run_loso_cv(
         subjects=ALL_SUBJECTS,
         processed_dir=PROCESSED_DIR,
@@ -181,7 +229,7 @@ def _run_loso() -> None:
     )
 
 
-def _run_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
+def _run_seizure_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
     bundle = load_model_bundle(DEFAULT_MODEL_PATH)
     detector = StreamingSeizureDetector(model_bundle=bundle)
     threshold = detector.smoother.threshold
@@ -266,23 +314,121 @@ def _run_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
         )
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+def _print_dementia_metrics(title: str, metrics: dict[str, object]) -> None:
+    mode = str(metrics["mode"])
+    class_names: list[str] = list(metrics["class_names"])  # type: ignore[arg-type]
+    cm = metrics["confusion_matrix"]
+    print(
+        f"[{title}] Mode={mode} | {metrics['n_subjects']} subjects, "
+        f"{metrics['n_windows']} clean 4s windows"
+    )
+    if mode == "binary":
+        print(
+            f"  Window-level  -> ROC-AUC: {metrics['window_roc_auc']:.4f} | "
+            f"Bal Acc: {metrics['window_balanced_accuracy']:.4f} | "
+            f"F1: {metrics['window_f1']:.4f}"
+        )
+        print(
+            f"  Subject-level -> ROC-AUC: {metrics['subject_roc_auc']:.4f} | "
+            f"Bal Acc: {metrics['subject_balanced_accuracy']:.4f} | "
+            f"Sens (AD): {metrics['subject_sensitivity']:.4f} | "
+            f"Spec (CN): {metrics['subject_specificity']:.4f} | "
+            f"F1: {metrics['subject_f1']:.4f}"
+        )
+    else:
+        print(
+            f"  Window-level  -> Macro F1: {metrics['window_macro_f1']:.4f} | "
+            f"Bal Acc: {metrics['window_balanced_accuracy']:.4f}"
+        )
+        print(
+            f"  Subject-level -> Macro F1: {metrics['subject_macro_f1']:.4f} | "
+            f"Bal Acc: {metrics['subject_balanced_accuracy']:.4f}"
+        )
 
-    if not any(
+    print(f"  Subject Confusion Matrix (rows=true, cols=pred {class_names}):")
+    for idx, row in enumerate(cm):  # type: ignore[arg-type]
+        print(f"    {class_names[idx]:<4}: {list(map(int, row))}")
+
+
+def _stream_dementia_session(
+    session_name: str,
+    windows: np.ndarray,
+    fs: float,
+    notch_freq: float,
+    bundle: dict[str, object],
+) -> None:
+    print(
+        f"\n[dementia simulate-live] Session '{session_name}' "
+        f"({len(windows)} x 4s windows @ {fs:.0f} Hz):"
+    )
+    probs: list[float] = []
+    for idx in range(len(windows)):
+        res = predict_dementia_window(
+            windows[idx],
+            fs=fs,
+            notch_freq=notch_freq,
+            model_bundle=bundle,
+        )
+        probs.append(float(res["ad_probability"]))
+        cum_mean = float(np.mean(probs))
+        state = classify_dementia_probability(cum_mean)
+        print(
+            f"  Win {idx + 1:02d} | Clean={res['is_clean']!s:<5} | "
+            f"Win P(AD)={res['ad_probability']:.4f} | "
+            f"Session Mean P(AD)={cum_mean:.4f} | State: {state}"
+        )
+    final_mean = float(np.mean(probs))
+    final_state = classify_dementia_probability(final_mean)
+    print(
+        f"  => Final Screening Result ({session_name}): "
+        f"Mean P(AD)={final_mean:.4f} -> {final_state}"
+    )
+
+
+def _run_dementia_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
+    bundle = load_dementia_model_bundle(DEMENTIA_MODEL_PATH)
+    clips_path = DEMENTIA_LIVE_CLIPS_PATH
+
+    if not use_synthetic and clips_path.exists():
+        with np.load(clips_path, allow_pickle=False) as data:
+            clip_fs = float(data["fs"])
+            ran_any = False
+            if "cn_X" in data:
+                sid = str(data["cn_subject_id"]) if "cn_subject_id" in data else "CN"
+                _stream_dementia_session(
+                    f"Real CN ({sid})", data["cn_X"], clip_fs, notch_freq, bundle
+                )
+                ran_any = True
+            if "ad_X" in data:
+                sid = str(data["ad_subject_id"]) if "ad_subject_id" in data else "AD"
+                _stream_dementia_session(
+                    f"Real AD ({sid})", data["ad_X"], clip_fs, notch_freq, bundle
+                )
+                ran_any = True
+            if ran_any:
+                return
+
+    reason = "--synthetic flag passed" if use_synthetic else f"{clips_path.name} missing"
+    print(f"[dementia simulate-live] Using synthetic resting-state EEG ({reason})")
+    cn_wins = np.stack(
         [
-            args.generate_sample,
-            args.preprocess,
-            args.train,
-            args.evaluate,
-            args.loso,
-            args.simulate_live,
-        ]
-    ):
-        parser.print_help()
-        return 0
+            generate_synthetic_dementia_window("C", fs=DEMENTIA_TARGET_FS, seed=500 + i)
+            for i in range(15)
+        ],
+        axis=0,
+    )
+    ad_wins = np.stack(
+        [
+            generate_synthetic_dementia_window("A", fs=DEMENTIA_TARGET_FS, seed=600 + i)
+            for i in range(15)
+        ],
+        axis=0,
+    )
+    _stream_dementia_session("Synthetic Healthy (CN)", cn_wins, DEMENTIA_TARGET_FS, notch_freq, bundle)
+    _stream_dementia_session("Synthetic AD-like", ad_wins, DEMENTIA_TARGET_FS, notch_freq, bundle)
 
+
+def _run_seizure_task(args: argparse.Namespace, notch_freq: float) -> int:
     if args.generate_sample:
         saved_paths = generate_sample_dataset(processed_dir=PROCESSED_DIR)
         print(f"[generate-sample] Created {len(saved_paths)} synthetic subject files:")
@@ -295,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
             train_subjects=TRAIN_SUBJECTS,
             raw_dir=RAW_CHBMIT_DIR,
             processed_dir=PROCESSED_DIR,
-            notch_freq=args.notch_freq,
+            notch_freq=notch_freq,
         )
         print(f"[preprocess] Saved {len(saved_paths)} compact feature files.")
 
@@ -313,15 +459,107 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.evaluate:
-        _run_evaluate()
+        _run_seizure_evaluate()
 
     if args.loso:
-        _run_loso()
+        _run_seizure_loso()
 
     if args.simulate_live:
-        _run_simulate_live(use_synthetic=args.synthetic, notch_freq=args.notch_freq)
+        _run_seizure_simulate_live(use_synthetic=args.synthetic, notch_freq=notch_freq)
 
     return 0
+
+
+def _run_dementia_task(args: argparse.Namespace, notch_freq: float) -> int:
+    if args.download:
+        download_on004504(
+            mode=args.mode,
+            limit=args.limit,
+            output_dir=RAW_ON004504_DIR,
+        )
+
+    if args.preprocess:
+        saved = preprocess_dementia_subjects(
+            raw_dir=RAW_ON004504_DIR,
+            processed_dir=DEMENTIA_PROCESSED_DIR,
+            mode=args.mode,
+            limit=args.limit,
+            notch_freq=notch_freq,
+            live_clips_path=DEMENTIA_LIVE_CLIPS_PATH,
+        )
+        print(
+            f"[dementia preprocess] Saved {len(saved)} subject files to {DEMENTIA_PROCESSED_DIR}"
+        )
+
+    if args.cv:
+        metrics = run_dementia_cv(
+            processed_dir=DEMENTIA_PROCESSED_DIR,
+            mode=args.mode,
+            loso=False,
+        )
+        _print_dementia_metrics(f"dementia {metrics['cv_name']}", metrics)
+
+    if args.loso:
+        metrics = run_dementia_cv(
+            processed_dir=DEMENTIA_PROCESSED_DIR,
+            mode=args.mode,
+            loso=True,
+        )
+        _print_dementia_metrics(f"dementia {metrics['cv_name']}", metrics)
+
+    if args.train:
+        bundle = train_dementia_model(
+            processed_dir=DEMENTIA_PROCESSED_DIR,
+            model_path=DEMENTIA_MODEL_PATH,
+            mode=args.mode,
+        )
+        clear_dementia_model_cache()
+        print(
+            f"[dementia train] Saved {bundle['model_name']} (mode={bundle['mode']}, "
+            f"train_subjects={len(bundle['train_subject_ids'])}, "
+            f"held_out_test_subjects={len(bundle['test_subject_ids'])}) "
+            f"to {DEMENTIA_MODEL_PATH}"
+        )
+
+    if args.evaluate:
+        metrics = evaluate_dementia_model(
+            processed_dir=DEMENTIA_PROCESSED_DIR,
+            model_path=DEMENTIA_MODEL_PATH,
+        )
+        _print_dementia_metrics("dementia evaluate (held-out 20%)", metrics)
+
+    if args.simulate_live:
+        _run_dementia_simulate_live(use_synthetic=args.synthetic, notch_freq=notch_freq)
+
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    has_action = any(
+        [
+            args.download,
+            args.generate_sample,
+            args.preprocess,
+            args.train,
+            args.evaluate,
+            args.cv,
+            args.loso,
+            args.simulate_live,
+        ]
+    )
+    if not has_action:
+        parser.print_help()
+        return 0
+
+    default_notch = DEMENTIA_NOTCH_FREQ if args.task == "dementia" else NOTCH_FREQ
+    notch_freq = float(args.notch_freq if args.notch_freq is not None else default_notch)
+
+    if args.task == "dementia":
+        return _run_dementia_task(args, notch_freq)
+    return _run_seizure_task(args, notch_freq)
 
 
 if __name__ == "__main__":
