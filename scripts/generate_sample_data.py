@@ -185,6 +185,63 @@ def generate_sample_dataset(
     return saved_paths
 
 
+def generate_synthetic_dementia_window(
+    group: str = "C",
+    n_channels: int | None = None,
+    fs: float | None = None,
+    duration_sec: float | None = None,
+    seed: int | None = None,
+) -> np.ndarray:
+    """Create a synthetic 4s resting-state EEG window in uV for CN, FTD, or AD."""
+    _ensure_project_root()
+    from src.config import (
+        DEMENTIA_CHANNELS_10_20,
+        DEMENTIA_TARGET_FS,
+        DEMENTIA_WINDOW_SEC,
+    )
+
+    channels = n_channels if n_channels is not None else len(DEMENTIA_CHANNELS_10_20)
+    sample_rate = float(fs if fs is not None else DEMENTIA_TARGET_FS)
+    win_sec = float(duration_sec if duration_sec is not None else DEMENTIA_WINDOW_SEC)
+
+    rng = np.random.default_rng(seed)
+    n_samples = round(sample_rate * win_sec)
+    t = np.arange(n_samples, dtype=np.float64) / sample_rate
+    window = np.zeros((channels, n_samples), dtype=np.float64)
+    grp = group.strip().upper()
+
+    for ch in range(channels):
+        phase = rng.uniform(0.0, 2.0 * np.pi)
+        if grp == "A":
+            # AD-like slowing: elevated 2 Hz delta + 5.5 Hz theta, suppressed alpha
+            sig = (
+                18.0 * np.sin(2.0 * np.pi * 2.2 * t + phase)
+                + 22.0 * np.sin(2.0 * np.pi * 5.5 * t + 0.5 * phase)
+                + 5.0 * np.sin(2.0 * np.pi * 10.2 * t)
+                + 4.0 * rng.normal(0.0, 1.0, size=n_samples)
+            )
+        elif grp == "F":
+            # FTD-like intermediate frontotemporal theta/alpha mix
+            sig = (
+                11.0 * np.sin(2.0 * np.pi * 3.0 * t + phase)
+                + 15.0 * np.sin(2.0 * np.pi * 6.5 * t + 0.5 * phase)
+                + 11.0 * np.sin(2.0 * np.pi * 10.0 * t)
+                + 3.5 * rng.normal(0.0, 1.0, size=n_samples)
+            )
+        else:
+            # Healthy (CN): dominant 10 Hz resting alpha
+            sig = (
+                4.0 * np.sin(2.0 * np.pi * 2.0 * t + phase)
+                + 5.0 * np.sin(2.0 * np.pi * 5.5 * t)
+                + 24.0 * np.sin(2.0 * np.pi * 10.2 * t + 0.3 * phase)
+                + 6.0 * np.sin(2.0 * np.pi * 18.0 * t)
+                + 3.0 * rng.normal(0.0, 1.0, size=n_samples)
+            )
+        window[ch] = sig
+
+    return window
+
+
 if __name__ == "__main__":
     _ensure_project_root()
     from src.config import PROCESSED_DIR

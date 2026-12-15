@@ -81,3 +81,58 @@ RANDOM_STATE = 42
 
 # PhysioNet CHB-MIT download metadata
 CHBMIT_BASE_URL = "https://physionet.org/files/chbmit/1.0.0"
+
+# Resting-state Dementia / Alzheimer's (NEMAR on004504 / ds004504) configuration
+RAW_ON004504_DIR = DATA_DIR / "raw" / "on004504"
+DEMENTIA_PROCESSED_DIR = PROCESSED_DIR / "dementia"
+DEMENTIA_LIVE_CLIPS_PATH = DEMENTIA_PROCESSED_DIR / "live_clips.npz"
+DEMENTIA_MODEL_PATH = MODELS_DIR / "dementia_rf.joblib"
+ON004504_BASE_URL = "https://data.nemar.org/on004504/latest"
+
+DEMENTIA_NATIVE_FS = 500  # Hz (AHEPA Hospital EEG recordings)
+DEMENTIA_TARGET_FS = 256  # Hz (consistent with pipeline DSP)
+DEMENTIA_WINDOW_SEC = 4.0
+DEMENTIA_WINDOW_SAMPLES = int(DEMENTIA_TARGET_FS * DEMENTIA_WINDOW_SEC)  # 1024 samples
+DEMENTIA_BANDPASS_LOW = 0.5  # Hz
+DEMENTIA_BANDPASS_HIGH = 45.0  # Hz
+DEMENTIA_NOTCH_FREQ = 50.0  # Hz (European 50 Hz mains for AHEPA Greece)
+DEMENTIA_MAX_PTP_UV = 250.0  # Peak-to-peak artifact rejection threshold (uV)
+DEMENTIA_MIN_STD_UV = 0.1  # Flatline rejection threshold (uV)
+
+DEMENTIA_BANDS = {
+    "delta": (0.5, 4.0),
+    "theta": (4.0, 8.0),
+    "alpha": (8.0, 13.0),
+    "beta": (13.0, 30.0),
+    "gamma": (30.0, 45.0),
+}
+
+# Standard 19 10-20 scalp EEG channels
+DEMENTIA_CHANNELS_10_20 = [
+    "FP1",
+    "FP2",
+    "F7",
+    "F3",
+    "FZ",
+    "F4",
+    "F8",
+    "T3",
+    "C3",
+    "CZ",
+    "C4",
+    "T4",
+    "T5",
+    "P3",
+    "PZ",
+    "P4",
+    "T6",
+    "O1",
+    "O2",
+]
+
+DEMENTIA_BINARY_GROUPS = {"C": 0, "A": 1}
+DEMENTIA_MULTICLASS_GROUPS = {"C": 0, "F": 1, "A": 2}
+DEMENTIA_INCONCLUSIVE_LOW = 0.40
+DEMENTIA_INCONCLUSIVE_HIGH = 0.60
+DEMENTIA_CV_FOLDS = 5
+DEMENTIA_TEST_SIZE = 0.20
