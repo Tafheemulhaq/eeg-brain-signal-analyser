@@ -26,8 +26,18 @@ from src.data_loader import (
     sample_training_fold,
     select_common_eeg_channels,
 )
-from src.features import extract_energy_features, extract_features
-from src.inference import TemporalSmoother, predict_window, smooth_probabilities
+from src.features import (
+    CausalBaselineTracker,
+    compute_log_rms,
+    extract_features,
+    get_feature_names,
+)
+from src.inference import (
+    StreamingSeizureDetector,
+    TemporalSmoother,
+    predict_window,
+    smooth_probabilities,
+)
 from src.model import (
     compute_event_metrics,
     evaluate_model,
@@ -63,24 +73,53 @@ def test_preprocess_window_shapes_and_normalization() -> None:
     assert np.all(np.isfinite(processed_50))
 
 
-def test_extract_features_shape_and_energy_preservation() -> None:
-    raw = generate_synthetic_window(is_seizure=True, fs=NATIVE_FS, seed=11)
-    processed, filtered = preprocess_window_with_filtered(
-        raw, fs=NATIVE_FS, target_fs=TARGET_FS
-    )
-    feats = extract_features(processed, fs=TARGET_FS, pre_zscore_window=filtered)
-
+def test_extract_features_and_voltage_invariance() -> None:
     n_ch = len(COMMON_BIPOLAR_CHANNELS)
     per_ch_zscored = len(EEG_BANDS) * 2 + 3
-    expected_len = n_ch * (per_ch_zscored + 2)
-    assert feats.ndim == 1
-    assert feats.shape == (expected_len,)
-    assert np.all(np.isfinite(feats))
-    assert np.all(feats[: n_ch * per_ch_zscored] >= 0.0)
+    expected_len = n_ch * (per_ch_zscored + 1)
+    assert len(get_feature_names(n_ch)) == expected_len
 
-    low_en = extract_energy_features(filtered)
-    high_en = extract_energy_features(filtered * 10.0)
-    assert np.allclose(high_en - low_en, 1.0, atol=1e-5)
+    # Simulate a recording of 10 resting windows followed by 4 higher-energy seizure windows
+    base_windows = [
+        generate_synthetic_window(is_seizure=(idx >= 10), fs=NATIVE_FS, seed=200 + idx)
+        for idx in range(14)
+    ]
+
+    def _run_stream(scale: float) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        tracker = CausalBaselineTracker(window_size=150)
+        rel_list: list[np.ndarray] = []
+        feat_list: list[np.ndarray] = []
+        for win in base_windows:
+            processed, filtered = preprocess_window_with_filtered(
+                win * scale, fs=NATIVE_FS, target_fs=TARGET_FS
+            )
+            rel = tracker.update(compute_log_rms(filtered))
+            feats = extract_features(
+                processed, fs=TARGET_FS, precomputed_rel_energy=rel
+            )
+            rel_list.append(rel)
+            feat_list.append(feats)
+        return rel_list, feat_list
+
+    rel_1x, feats_1x = _run_stream(1.0)
+    rel_03x, feats_03x = _run_stream(0.3)
+    rel_3x, feats_3x = _run_stream(3.0)
+
+    # Window t=0 starts with rel_log_rms == 0.0
+    assert np.allclose(rel_1x[0], 0.0)
+    assert feats_1x[0].shape == (expected_len,)
+    assert np.all(np.isfinite(feats_1x[-1]))
+    assert np.all(feats_1x[-1][: n_ch * per_ch_zscored] >= 0.0)
+
+    # Scaling a recording by 0.3x or 3.0x produces identical rel_log_rms & features
+    for idx in range(1, len(base_windows)):
+        assert np.allclose(rel_03x[idx], rel_1x[idx], atol=1e-5)
+        assert np.allclose(rel_3x[idx], rel_1x[idx], atol=1e-5)
+        assert np.allclose(feats_03x[idx], feats_1x[idx], atol=1e-5)
+        assert np.allclose(feats_3x[idx], feats_1x[idx], atol=1e-5)
+
+    # Higher-amplitude seizure window has strictly positive rel_log_rms vs resting baseline
+    assert np.mean(rel_1x[-1]) > 0.1
 
 
 def test_summary_parser_and_channel_cleaner(tmp_path: Path) -> None:
@@ -147,7 +186,6 @@ def test_temporal_smoother_and_threshold_recommender() -> None:
     assert ev_metrics["false_alarm_events"] == 2
     assert np.isclose(ev_metrics["smoothed_false_alarms_per_hour"], 2.0)
 
-    # Tied event sensitivity & FA/Hr -> prefer highest window sensitivity (lowest thr) + 0.05 capped at 0.75
     sweep = [
         {"threshold": 0.50, "event_sensitivity": 1.0, "smoothed_false_alarms_per_hour": 1.0, "window_sensitivity": 0.90},
         {"threshold": 0.60, "event_sensitivity": 1.0, "smoothed_false_alarms_per_hour": 0.0, "window_sensitivity": 0.85},
@@ -157,7 +195,7 @@ def test_temporal_smoother_and_threshold_recommender() -> None:
     assert np.isclose(select_best_threshold(sweep), 0.65)
 
 
-def test_train_evaluate_loso_and_predict_window(tmp_path: Path) -> None:
+def test_train_evaluate_loso_and_streaming_inference(tmp_path: Path) -> None:
     processed_dir = tmp_path / "processed"
     model_path = tmp_path / "seizure_rf.joblib"
     generate_sample_dataset(
@@ -206,7 +244,7 @@ def test_train_evaluate_loso_and_predict_window(tmp_path: Path) -> None:
     assert loso["total_seizures"] == 3
     assert 0.0 <= loso["pooled_event_sensitivity"] <= 1.0
 
-    # Stream raw live_clip waveform stored in chb08.npz end-to-end through predict_window()
+    # Standalone single-window call (no baseline history) succeeds gracefully
     chb08_details = load_processed_subject_details("chb08", processed_dir=processed_dir)
     live_clip = chb08_details["live_clip"]
     assert live_clip is not None
@@ -214,6 +252,15 @@ def test_train_evaluate_loso_and_predict_window(tmp_path: Path) -> None:
     res = predict_window(raw_clip[0], fs=float(live_clip["fs"]), model_bundle=bundle)  # type: ignore[arg-type]
     assert res["label"] in {"Seizure", "Non-Seizure", "Inconclusive"}
     assert 0.0 <= res["probability"] <= 1.0
+
+    # StreamingSeizureDetector seeded with warmup_log_rms works end-to-end
+    detector = StreamingSeizureDetector(model_bundle=bundle)
+    warmup: np.ndarray | None = live_clip["warmup_log_rms"]  # type: ignore[assignment]
+    assert warmup is not None and len(warmup) > 0
+    detector.seed_baseline(warmup)
+    stream_res = detector.process_window(raw_clip[0], fs=float(live_clip["fs"]))  # type: ignore[arg-type]
+    assert stream_res["state"] in {"Normal", "Inconclusive", "Seizure"}
+    assert 0.0 <= stream_res["smoothed_probability"] <= 1.0
 
     inc_res = predict_window(
         raw_clip[0],

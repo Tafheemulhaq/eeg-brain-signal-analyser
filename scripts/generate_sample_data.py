@@ -21,6 +21,7 @@ def generate_synthetic_window(
     fs: float | None = None,
     duration_sec: float | None = None,
     seed: int | None = None,
+    amplitude_scale: float = 1.0,
 ) -> np.ndarray:
     """Create a realistic synthetic 2D [channels, samples] EEG window."""
     _ensure_project_root()
@@ -50,7 +51,7 @@ def generate_synthetic_window(
                 + 0.5 * np.sin(2.0 * np.pi * 9.5 * t)
                 + 0.25 * rng.normal(0.0, 1.0, size=n_samples)
             )
-        window[ch] = sig
+        window[ch] = sig * float(amplitude_scale)
 
     return window
 
@@ -61,10 +62,11 @@ def generate_sample_dataset(
     windows_per_class: int = 20,
     seed: int | None = None,
 ) -> list[Path]:
-    """Generate compact continuous feature .npz files for all subjects."""
+    """Generate compact continuous feature .npz files with causal rel_log_rms."""
     _ensure_project_root()
     from src.config import (
         ALL_SUBJECTS,
+        BASELINE_WINDOW_COUNT,
         COMMON_BIPOLAR_CHANNELS,
         NATIVE_FS,
         NOTCH_FREQ,
@@ -75,7 +77,11 @@ def generate_sample_dataset(
         TRAIN_NON_SEIZURE_RATIO,
         WINDOW_SEC,
     )
-    from src.features import extract_features
+    from src.features import (
+        CausalBaselineTracker,
+        compute_log_rms,
+        extract_features,
+    )
     from src.preprocess import preprocess_window_with_filtered
 
     target_subjects = subjects if subjects is not None else ALL_SUBJECTS
@@ -86,17 +92,20 @@ def generate_sample_dataset(
     saved_paths: list[Path] = []
 
     for sub_idx, subject in enumerate(target_subjects):
+        # Give each synthetic subject a distinct resting amplitude scale to exercise invariance
+        subject_scale = 0.5 + 0.6 * sub_idx
         pre_count = max(12, windows_per_class * (TRAIN_NON_SEIZURE_RATIO // 2))
         sz_count = max(8, windows_per_class)
         post_count = max(12, windows_per_class * (TRAIN_NON_SEIZURE_RATIO // 2))
         sequence = [0] * pre_count + [1] * sz_count + [0] * post_count
 
+        tracker = CausalBaselineTracker(window_size=BASELINE_WINDOW_COUNT)
         feats: list[np.ndarray] = []
         raw_clips: list[np.ndarray] = []
+        log_rms_history: list[np.ndarray] = []
         in_buffer: list[bool] = []
         ys: list[int] = []
 
-        # Mark immediate 2-window collar around seizure as buffer so safe negatives remain
         collar = 2
         for w_idx, label_val in enumerate(sequence):
             win_seed = run_seed + sub_idx * 5000 + w_idx
@@ -106,6 +115,7 @@ def generate_sample_dataset(
                 fs=NATIVE_FS,
                 duration_sec=WINDOW_SEC,
                 seed=win_seed,
+                amplitude_scale=subject_scale,
             )
             processed, filtered = preprocess_window_with_filtered(
                 raw_win,
@@ -113,8 +123,10 @@ def generate_sample_dataset(
                 target_fs=TARGET_FS,
                 notch_freq=NOTCH_FREQ,
             )
+            cur_log_rms = compute_log_rms(filtered)
+            rel_log_rms = tracker.update(cur_log_rms)
             feat_vec = extract_features(
-                processed, fs=TARGET_FS, pre_zscore_window=filtered
+                processed, fs=TARGET_FS, precomputed_rel_energy=rel_log_rms
             )
             feats.append(feat_vec.astype(np.float32))
             ys.append(label_val)
@@ -123,6 +135,7 @@ def generate_sample_dataset(
             in_buffer.append(in_sz_collar)
             if subject in test_set:
                 raw_clips.append(raw_win.astype(np.float32))
+                log_rms_history.append(cur_log_rms.astype(np.float32))
 
         x_feat = np.stack(feats, axis=0)
         y_arr = np.array(ys, dtype=np.int64)
@@ -152,11 +165,18 @@ def generate_sample_dataset(
         if subject in test_set:
             clip_start = max(0, pre_count - 6)
             clip_end = min(len(y_arr), pre_count + sz_count + 6)
+            warmup_start = max(0, clip_start - BASELINE_WINDOW_COUNT)
+            warmup_arr = (
+                np.stack(log_rms_history[warmup_start:clip_start], axis=0)
+                if clip_start > warmup_start
+                else np.empty((0, len(COMMON_BIPOLAR_CHANNELS)), dtype=np.float32)
+            )
             payload["live_clip_X"] = np.stack(raw_clips[clip_start:clip_end], axis=0)
             payload["live_clip_y"] = y_arr[clip_start:clip_end]
             payload["live_clip_fs"] = np.array(NATIVE_FS, dtype=np.float64)
             payload["live_clip_rec"] = np.array([rec_name] * (clip_end - clip_start))
             payload["live_clip_timestamps"] = timestamps[clip_start:clip_end]
+            payload["live_clip_warmup_log_rms"] = warmup_arr
 
         out_path = out_dir / f"{subject}.npz"
         np.savez_compressed(out_path, **payload)

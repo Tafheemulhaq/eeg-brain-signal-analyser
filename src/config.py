@@ -22,6 +22,7 @@ TRAIN_OVERLAP = 0.5  # 50% overlap for training windows
 EVAL_OVERLAP = 0.0  # non-overlapping windows for held-out evaluation
 TRAIN_NON_SEIZURE_RATIO = 4  # 1:4 seizure-to-non-seizure training ratio
 SEIZURE_BUFFER_SEC = 300  # 5-minute pre/post-seizure exclusion buffer
+BASELINE_WINDOW_COUNT = 150  # 150 x 2s = 5-minute causal baseline median window
 
 # Filtering parameters
 BANDPASS_LOW = 0.5  # Hz

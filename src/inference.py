@@ -1,4 +1,4 @@
-"""Standalone window inference, temporal smoothing, and multi-model screening hook."""
+"""Standalone window inference, causal baseline tracking, and temporal smoothing."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import joblib
 import numpy as np
 
 from src.config import (
+    BASELINE_WINDOW_COUNT,
     DEFAULT_MODEL_PATH,
     INCONCLUSIVE_HIGH,
     INCONCLUSIVE_LOW,
@@ -20,7 +21,7 @@ from src.config import (
     SMOOTH_WINDOW,
     TARGET_FS,
 )
-from src.features import extract_features
+from src.features import CausalBaselineTracker, compute_log_rms, extract_features
 from src.preprocess import preprocess_window_with_filtered
 
 _MODEL_CACHE: dict[Path, dict[str, Any]] = {}
@@ -52,7 +53,9 @@ def predict_window(
     inconclusive_low: float | None = None,
     inconclusive_high: float | None = None,
     preprocessed: bool = False,
-    precomputed_energy: np.ndarray | None = None,
+    baseline_tracker: CausalBaselineTracker | None = None,
+    baseline_log_rms: np.ndarray | None = None,
+    precomputed_rel_energy: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Run preprocessing, feature extraction, and calibrated prediction on a 2D window.
 
@@ -67,8 +70,11 @@ def predict_window(
         inconclusive_high: Upper probability bound for "Inconclusive" band.
         preprocessed: Set True if window_array is already resampled, filtered, and
             Z-score normalized at target_fs.
-        precomputed_energy: Optional pre-Z-score energy vector [channels * 2] paired
-            with a preprocessed window from .npz storage.
+        baseline_tracker: Optional streaming CausalBaselineTracker updated causally
+            with each raw/filtered window's log-RMS.
+        baseline_log_rms: Optional static baseline log-RMS vector [channels] used when
+            baseline_tracker is None.
+        precomputed_rel_energy: Optional precomputed rel_log_rms vector [channels].
 
     Returns:
         Dictionary with label ("Seizure", "Non-Seizure", or "Inconclusive"),
@@ -94,6 +100,7 @@ def predict_window(
                 "Preprocessed EEG window must be a finite 2D [channels, samples] array."
             )
         filtered = None
+        rel_energy = precomputed_rel_energy
     else:
         processed, filtered = preprocess_window_with_filtered(
             window_array,
@@ -101,12 +108,19 @@ def predict_window(
             target_fs=target_fs,
             notch_freq=notch_freq,
         )
+        if precomputed_rel_energy is not None:
+            rel_energy = precomputed_rel_energy
+        elif baseline_tracker is not None:
+            rel_energy = baseline_tracker.update(compute_log_rms(filtered))
+        else:
+            rel_energy = None
 
     features = extract_features(
         processed,
         fs=target_fs,
         pre_zscore_window=filtered,
-        precomputed_energy=precomputed_energy,
+        baseline_log_rms=baseline_log_rms,
+        precomputed_rel_energy=rel_energy,
     ).reshape(1, -1)
 
     expected_channels = bundle.get("n_channels")
@@ -193,6 +207,74 @@ class TemporalSmoother:
             "is_alarm": is_alarm,
             "consecutive_above": self._consecutive_above,
         }
+
+
+class StreamingSeizureDetector:
+    """Stateful live EEG detector combining causal baseline tracking & smoothing."""
+
+    def __init__(
+        self,
+        model_bundle: dict[str, Any] | None = None,
+        model_path: Path = DEFAULT_MODEL_PATH,
+        baseline_windows: int = BASELINE_WINDOW_COUNT,
+        smooth_window: int | None = None,
+        threshold: float | None = None,
+        inconclusive_low: float | None = None,
+        min_consecutive: int | None = None,
+    ) -> None:
+        self.bundle = (
+            model_bundle if model_bundle is not None else load_model_bundle(model_path)
+        )
+        self.baseline_tracker = CausalBaselineTracker(window_size=baseline_windows)
+        self.smoother = TemporalSmoother(
+            window_size=int(
+                smooth_window
+                if smooth_window is not None
+                else self.bundle.get("smooth_window", SMOOTH_WINDOW)
+            ),
+            threshold=float(
+                threshold
+                if threshold is not None
+                else self.bundle.get("recommended_threshold", RECOMMENDED_THRESHOLD)
+            ),
+            inconclusive_low=float(
+                inconclusive_low
+                if inconclusive_low is not None
+                else self.bundle.get("inconclusive_low", INCONCLUSIVE_LOW)
+            ),
+            min_consecutive=int(
+                min_consecutive
+                if min_consecutive is not None
+                else self.bundle.get("min_consecutive", MIN_CONSECUTIVE_WINDOWS)
+            ),
+        )
+
+    def reset(self) -> None:
+        """Reset both causal baseline buffer and temporal smoother."""
+        self.baseline_tracker.reset()
+        self.smoother.reset()
+
+    def seed_baseline(self, warmup_log_rms: np.ndarray) -> None:
+        """Seed causal baseline median with preceding resting log-RMS history."""
+        self.baseline_tracker.seed(warmup_log_rms)
+
+    def process_window(
+        self,
+        window_array: np.ndarray,
+        fs: float = NATIVE_FS,
+        notch_freq: float | None = NOTCH_FREQ,
+    ) -> dict[str, Any]:
+        """Run end-to-end causal baseline normalization, prediction, and smoothing."""
+        pred = predict_window(
+            window_array=window_array,
+            fs=fs,
+            notch_freq=notch_freq,
+            model_bundle=self.bundle,
+            preprocessed=False,
+            baseline_tracker=self.baseline_tracker,
+        )
+        smoothed = self.smoother.update(pred["probability"])
+        return {**pred, **smoothed}
 
 
 def smooth_probabilities(

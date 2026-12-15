@@ -10,6 +10,7 @@ import mne
 import numpy as np
 
 from src.config import (
+    BASELINE_WINDOW_COUNT,
     COMMON_BIPOLAR_CHANNELS,
     NATIVE_FS,
     NOTCH_FREQ,
@@ -21,7 +22,11 @@ from src.config import (
     TRAIN_NON_SEIZURE_RATIO,
     WINDOW_SEC,
 )
-from src.features import extract_features
+from src.features import (
+    CausalBaselineTracker,
+    compute_log_rms,
+    extract_features,
+)
 from src.preprocess import preprocess_window_with_filtered
 
 _FILE_RE = re.compile(r"^File\s+Name:\s*(.+?\.edf)\s*$", re.IGNORECASE)
@@ -178,9 +183,11 @@ def _extract_live_clip_from_edf(
     fs: float,
     seizures: list[tuple[int, int]],
     edf_name: str,
+    log_rms_history: list[np.ndarray],
     max_windows: int = 26,
+    baseline_windows: int = BASELINE_WINDOW_COUNT,
 ) -> dict[str, np.ndarray]:
-    """Extract one small raw [N, channels, samples] clip around a seizure for live sim."""
+    """Extract a raw [N, channels, samples] clip plus preceding warmup log-RMS."""
     s_start, s_end = min(seizures, key=lambda pair: pair[1] - pair[0])
     total_samples = raw.n_times
     total_sec = total_samples / fs
@@ -194,11 +201,23 @@ def _extract_live_clip_from_edf(
         clip_start_sec = max(0.0, float(s_start) - 12.0)
         clip_end_sec = min(total_sec, clip_start_sec + max_windows * WINDOW_SEC)
 
+    # Align clip start to the exact 2-second grid used by continuous feature extraction
+    clip_start_idx = min(round(clip_start_sec / WINDOW_SEC), len(log_rms_history))
+    aligned_start_sec = clip_start_idx * WINDOW_SEC
+    warmup_start_idx = max(0, clip_start_idx - baseline_windows)
+    if clip_start_idx > warmup_start_idx:
+        warmup_log_rms = np.stack(
+            log_rms_history[warmup_start_idx:clip_start_idx], axis=0
+        ).astype(np.float32)
+    else:
+        n_ch = len(picks)
+        warmup_log_rms = np.empty((0, n_ch), dtype=np.float32)
+
     raw_windows: list[np.ndarray] = []
     clip_labels: list[int] = []
     clip_timestamps: list[float] = []
 
-    t = clip_start_sec
+    t = aligned_start_sec
     while t + WINDOW_SEC <= clip_end_sec and len(raw_windows) < max_windows:
         start_idx = round(t * fs)
         stop_idx = start_idx + win_samples
@@ -216,6 +235,7 @@ def _extract_live_clip_from_edf(
         "live_clip_fs": np.array(fs, dtype=np.float64),
         "live_clip_rec": np.array([edf_name] * len(raw_windows)),
         "live_clip_timestamps": np.array(clip_timestamps, dtype=np.float64),
+        "live_clip_warmup_log_rms": warmup_log_rms,
     }
 
 
@@ -224,6 +244,7 @@ def _extract_continuous_features_from_single_edf(
     seizures: list[tuple[int, int]],
     notch_freq: float | None,
     buffer_sec: float = SEIZURE_BUFFER_SEC,
+    baseline_windows: int = BASELINE_WINDOW_COUNT,
     capture_live_clip: bool = False,
 ) -> tuple[
     list[np.ndarray],
@@ -233,7 +254,7 @@ def _extract_continuous_features_from_single_edf(
     list[str],
     dict[str, np.ndarray] | None,
 ]:
-    """Stream one EDF file, extracting continuous 2s feature vectors without keeping raw EEG."""
+    """Stream one EDF file, extracting continuous 2s causal baseline-relative features."""
     raw = mne.io.read_raw_edf(edf_path, preload=False, verbose=False)
     try:
         fs = float(raw.info["sfreq"])
@@ -243,11 +264,14 @@ def _extract_continuous_features_from_single_edf(
         total_sec = total_samples / fs
         win_samples_native = round(WINDOW_SEC * fs)
 
+        # Fresh causal baseline buffer per EDF recording so baselines never leak across files
+        tracker = CausalBaselineTracker(window_size=baseline_windows)
         features: list[np.ndarray] = []
         labels: list[int] = []
         in_buffer: list[bool] = []
         timestamps: list[float] = []
         recording_ids: list[str] = []
+        log_rms_history: list[np.ndarray] = []
 
         t = 0.0
         while t + WINDOW_SEC <= total_sec:
@@ -262,8 +286,15 @@ def _extract_continuous_features_from_single_edf(
                 target_fs=TARGET_FS,
                 notch_freq=notch_freq,
             )
+            cur_log_rms = compute_log_rms(filtered)
+            rel_log_rms = tracker.update(cur_log_rms)
+            if capture_live_clip:
+                log_rms_history.append(cur_log_rms.astype(np.float32))
+
             feat_vec = extract_features(
-                processed, fs=TARGET_FS, pre_zscore_window=filtered
+                processed,
+                fs=TARGET_FS,
+                precomputed_rel_energy=rel_log_rms,
             )
             features.append(feat_vec.astype(np.float32))
             labels.append(_window_seizure_label(t, t + WINDOW_SEC, seizures))
@@ -280,6 +311,8 @@ def _extract_continuous_features_from_single_edf(
                 fs=fs,
                 seizures=seizures,
                 edf_name=edf_path.name,
+                log_rms_history=log_rms_history,
+                baseline_windows=baseline_windows,
             )
 
         return features, labels, in_buffer, timestamps, recording_ids, live_clip
@@ -331,6 +364,7 @@ def process_subject(
             seizures=seizures,
             notch_freq=notch_freq,
             buffer_sec=SEIZURE_BUFFER_SEC,
+            baseline_windows=BASELINE_WINDOW_COUNT,
             capture_live_clip=want_clip and (live_clip_payload is None),
         )
         all_features.extend(feats)
@@ -451,12 +485,7 @@ def load_processed_subject_details(
             from src.features import extract_features_batch
 
             x_raw = data["X"].astype(np.float64)
-            en = (
-                data["energy_features"].astype(np.float64)
-                if "energy_features" in data
-                else None
-            )
-            x_feat = extract_features_batch(x_raw, fs=TARGET_FS, energy_features=en)
+            x_feat = extract_features_batch(x_raw, fs=TARGET_FS)
         else:
             raise ValueError(f"Missing X_feat or X in {npz_path}.")
 
@@ -504,12 +533,18 @@ def load_processed_subject_details(
 
         live_clip: dict[str, object] | None = None
         if "live_clip_X" in data:
+            warmup = (
+                data["live_clip_warmup_log_rms"].astype(np.float64)
+                if "live_clip_warmup_log_rms" in data
+                else None
+            )
             live_clip = {
                 "X": data["live_clip_X"].astype(np.float64),
                 "y": data["live_clip_y"].astype(np.int64),
                 "fs": float(data["live_clip_fs"]),
                 "recording_ids": data["live_clip_rec"].astype(str),
                 "timestamps": data["live_clip_timestamps"].astype(np.float64),
+                "warmup_log_rms": warmup,
             }
 
     return {
