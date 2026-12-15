@@ -130,9 +130,29 @@ DEMENTIA_CHANNELS_10_20 = [
     "O2",
 ]
 
+DEMENTIA_REGIONS = {
+    "frontal": ("FP1", "FP2", "F3", "F4", "F7", "F8", "FZ"),
+    "temporal": ("T3", "T4", "T5", "T6"),
+    "central": ("C3", "C4", "CZ"),
+    "posterior": ("P3", "P4", "PZ", "O1", "O2"),
+}
+
+DEMENTIA_ASYMMETRY_PAIRS = (
+    ("FP1", "FP2"),
+    ("F3", "F4"),
+    ("F7", "F8"),
+    ("T3", "T4"),
+    ("T5", "T6"),
+    ("C3", "C4"),
+    ("P3", "P4"),
+    ("O1", "O2"),
+)
+
 DEMENTIA_BINARY_GROUPS = {"C": 0, "A": 1}
-DEMENTIA_MULTICLASS_GROUPS = {"C": 0, "F": 1, "A": 2}
+DEMENTIA_MULTICLASS_GROUPS = {"C": 0, "A": 1, "F": 2}
 DEMENTIA_INCONCLUSIVE_LOW = 0.40
 DEMENTIA_INCONCLUSIVE_HIGH = 0.60
+DEMENTIA_MULTICLASS_MIN_CONFIDENCE = 0.45
 DEMENTIA_CV_FOLDS = 5
 DEMENTIA_TEST_SIZE = 0.20
+DEMENTIA_LOGREG_C_GRID = (0.005, 0.01, 0.05, 0.1, 0.5, 1.0)

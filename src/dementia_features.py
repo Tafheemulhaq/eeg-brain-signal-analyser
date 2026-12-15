@@ -1,18 +1,23 @@
-"""Resting-state EEG preprocessing, artifact gating, and feature extraction."""
+"""Resting-state EEG preprocessing, artifact gating, and regional feature extraction."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 import numpy as np
 from scipy import integrate, signal
 
 from src.config import (
+    DEMENTIA_ASYMMETRY_PAIRS,
     DEMENTIA_BANDPASS_HIGH,
     DEMENTIA_BANDPASS_LOW,
     DEMENTIA_BANDS,
+    DEMENTIA_CHANNELS_10_20,
     DEMENTIA_MAX_PTP_UV,
     DEMENTIA_MIN_STD_UV,
     DEMENTIA_NATIVE_FS,
     DEMENTIA_NOTCH_FREQ,
+    DEMENTIA_REGIONS,
     DEMENTIA_TARGET_FS,
 )
 from src.preprocess import bandpass_and_notch_filter, resample_window
@@ -59,19 +64,88 @@ def is_clean_dementia_window(
     return bool(np.max(ptp) <= max_ptp_uv and np.min(stds) >= min_std_uv)
 
 
+def _compute_regional_and_asymmetry_features(
+    rel_powers: np.ndarray,
+    theta_alpha: np.ndarray,
+    ch_names: Sequence[str],
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Compute regional averages, anterior-posterior gradients, and L-R asymmetries."""
+    name_to_idx = {str(name).strip().upper(): idx for idx, name in enumerate(ch_names)}
+
+    regional_vals: list[float] = []
+    region_means: dict[str, dict[str, float]] = {}
+
+    for reg_name, reg_channels in DEMENTIA_REGIONS.items():
+        idxs = [name_to_idx[c] for c in reg_channels if c in name_to_idx]
+        if not idxs:
+            raise ValueError(
+                f"Cannot compute regional features for '{reg_name}'; channels {ch_names} missing."
+            )
+        mean_delta = float(np.mean(rel_powers[idxs, 0]))
+        mean_theta = float(np.mean(rel_powers[idxs, 1]))
+        mean_alpha = float(np.mean(rel_powers[idxs, 2]))
+        mean_beta = float(np.mean(rel_powers[idxs, 3]))
+        mean_ta = float(np.mean(theta_alpha[idxs]))
+
+        region_means[reg_name] = {
+            "rel_delta": mean_delta,
+            "rel_theta": mean_theta,
+            "rel_alpha": mean_alpha,
+            "rel_beta": mean_beta,
+            "theta_alpha": mean_ta,
+        }
+        regional_vals.extend(
+            [mean_delta, mean_theta, mean_alpha, mean_beta, mean_ta]
+        )
+
+    # Anterior-to-posterior gradients (FTD vs AD differentiators)
+    frontal = region_means["frontal"]
+    posterior = region_means["posterior"]
+    gradients = [
+        frontal["theta_alpha"] - posterior["theta_alpha"],
+        frontal["rel_delta"] - posterior["rel_delta"],
+        posterior["rel_alpha"] - frontal["rel_alpha"],
+    ]
+
+    # Left-right homologous hemispheric asymmetry
+    asymmetries: list[float] = []
+    for left_ch, right_ch in DEMENTIA_ASYMMETRY_PAIRS:
+        if left_ch not in name_to_idx or right_ch not in name_to_idx:
+            raise ValueError(
+                f"Missing homologous channel pair ({left_ch}, {right_ch}) in {ch_names}."
+            )
+        l_idx = name_to_idx[left_ch]
+        r_idx = name_to_idx[right_ch]
+
+        alpha_asym = float(rel_powers[l_idx, 2] - rel_powers[r_idx, 2])
+        ta_l = float(theta_alpha[l_idx])
+        ta_r = float(theta_alpha[r_idx])
+        ta_asym = (ta_l - ta_r) / (ta_l + ta_r + eps)
+        asymmetries.extend([alpha_asym, ta_asym])
+
+    return np.array(regional_vals + gradients + asymmetries, dtype=np.float64)
+
+
 def extract_dementia_features(
     filtered_window: np.ndarray,
     fs: float = DEMENTIA_TARGET_FS,
     bands: dict[str, tuple[float, float]] = DEMENTIA_BANDS,
+    ch_names: Sequence[str] = DEMENTIA_CHANNELS_10_20,
     eps: float = 1e-12,
 ) -> np.ndarray:
-    """Extract global resting-state EEG features per channel (no baseline subtraction).
+    """Extract per-channel resting-state features plus regional/asymmetry summaries.
 
-    Features per channel (14 total):
+    Per-channel features (14 x 19 = 266):
     - 5 relative Welch PSD band powers (delta, theta, alpha, beta, gamma)
     - 3 clinical slowing ratios: Theta/Alpha, Delta/Alpha, (Delta+Theta)/(Alpha+Beta)
     - 3 spectral shape stats (0.5-45 Hz): spectral entropy, median freq, peak freq
     - 3 Hjorth parameters: activity (log10 variance), mobility, complexity
+
+    Window-level spatial summary features (20 + 3 + 16 = 39):
+    - 4 scalp regions (frontal, temporal, central, posterior) x 5 means
+    - 3 anterior-to-posterior gradients
+    - 8 homologous pairs x 2 left-right asymmetries (rel_alpha, Theta/Alpha)
     """
     arr = np.asarray(filtered_window, dtype=np.float64)
     if arr.ndim != 2:
@@ -80,6 +154,10 @@ def extract_dementia_features(
         )
     if arr.shape[1] < 8:
         raise ValueError("Window must contain at least 8 samples.")
+    if arr.shape[0] != len(ch_names):
+        raise ValueError(
+            f"Expected {len(ch_names)} channels matching ch_names, got {arr.shape[0]}."
+        )
 
     nperseg = min(arr.shape[-1], round(fs * 2.0))
     freqs, psd = signal.welch(
@@ -119,12 +197,11 @@ def extract_dementia_features(
     delta_alpha = rel_delta / (rel_alpha + 1e-6)
     slow_fast = (rel_delta + rel_theta) / (rel_alpha + rel_beta + 1e-6)
 
-    # Spectral entropy, median frequency, and peak frequency across 0.5-45 Hz
     f_low = min(low for low, _ in bands.values())
     f_high = max(high for _, high in bands.values())
     spec_mask = (freqs >= f_low) & (freqs <= f_high)
     spec_freqs = freqs[spec_mask]
-    spec_psd = psd[..., spec_mask]  # [C, F]
+    spec_psd = psd[..., spec_mask]
 
     psd_sum = np.sum(spec_psd, axis=-1, keepdims=True)
     norm_psd = np.where(
@@ -143,7 +220,6 @@ def extract_dementia_features(
     peak_idx = np.argmax(spec_psd, axis=-1)
     peak_freq = spec_freqs[peak_idx]
 
-    # Hjorth parameters
     dx = np.diff(arr, axis=-1)
     ddx = np.diff(dx, axis=-1)
     var_x = np.var(arr, axis=-1)
@@ -175,13 +251,20 @@ def extract_dementia_features(
         ],
         axis=-1,
     )
-    return per_channel.reshape(-1)
+
+    spatial = _compute_regional_and_asymmetry_features(
+        rel_powers=rel_powers,
+        theta_alpha=theta_alpha,
+        ch_names=ch_names,
+    )
+    return np.concatenate([per_channel.reshape(-1), spatial], axis=0)
 
 
 def extract_dementia_features_batch(
     windows: np.ndarray,
     fs: float = DEMENTIA_TARGET_FS,
     bands: dict[str, tuple[float, float]] = DEMENTIA_BANDS,
+    ch_names: Sequence[str] = DEMENTIA_CHANNELS_10_20,
 ) -> np.ndarray:
     """Extract [n_windows, n_features] from 3D [N, C, T] filtered windows."""
     arr = np.asarray(windows, dtype=np.float64)
@@ -192,13 +275,17 @@ def extract_dementia_features_batch(
     if arr.shape[0] == 0:
         return np.empty((0, 0), dtype=np.float64)
     return np.vstack(
-        [extract_dementia_features(win, fs=fs, bands=bands) for win in arr]
+        [
+            extract_dementia_features(win, fs=fs, bands=bands, ch_names=ch_names)
+            for win in arr
+        ]
     )
 
 
 def get_dementia_feature_names(
-    n_channels: int,
+    n_channels: int = len(DEMENTIA_CHANNELS_10_20),
     bands: dict[str, tuple[float, float]] = DEMENTIA_BANDS,
+    ch_names: Sequence[str] = DEMENTIA_CHANNELS_10_20,
 ) -> list[str]:
     """Return ordered human-readable feature names matching extract_dementia_features()."""
     per_ch = [f"rel_{name}" for name in bands] + [
@@ -214,6 +301,24 @@ def get_dementia_feature_names(
     ]
     names: list[str] = []
     for ch_idx in range(n_channels):
+        ch_label = ch_names[ch_idx] if ch_idx < len(ch_names) else f"ch{ch_idx:02d}"
         for feat in per_ch:
-            names.append(f"ch{ch_idx:02d}_{feat}")
+            names.append(f"{ch_label}_{feat}")
+
+    for reg_name in DEMENTIA_REGIONS:
+        for stat in ("rel_delta", "rel_theta", "rel_alpha", "rel_beta", "theta_alpha"):
+            names.append(f"reg_{reg_name}_{stat}")
+
+    names.extend(
+        [
+            "frontal_minus_posterior_theta_alpha",
+            "frontal_minus_posterior_delta",
+            "posterior_minus_frontal_alpha",
+        ]
+    )
+
+    for left_ch, right_ch in DEMENTIA_ASYMMETRY_PAIRS:
+        names.append(f"asym_{left_ch}_{right_ch}_rel_alpha")
+        names.append(f"asym_{left_ch}_{right_ch}_theta_alpha")
+
     return names

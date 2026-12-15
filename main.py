@@ -17,7 +17,6 @@ from src.config import (
     ALL_SUBJECTS,
     DEFAULT_MODEL_PATH,
     DEMENTIA_LIVE_CLIPS_PATH,
-    DEMENTIA_MODEL_PATH,
     DEMENTIA_NOTCH_FREQ,
     DEMENTIA_PROCESSED_DIR,
     DEMENTIA_TARGET_FS,
@@ -36,6 +35,7 @@ from src.data_loader import (
     preprocess_subjects,
 )
 from src.dementia_inference import (
+    classify_dementia_multiclass,
     classify_dementia_probability,
     clear_dementia_model_cache,
     load_dementia_model_bundle,
@@ -44,6 +44,7 @@ from src.dementia_inference import (
 from src.dementia_loader import preprocess_dementia_subjects
 from src.dementia_model import (
     evaluate_dementia_model,
+    get_dementia_model_path,
     run_dementia_cv,
     train_dementia_model,
 )
@@ -69,7 +70,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=["binary", "multiclass"],
         default="binary",
-        help="Dementia classification mode: binary (AD vs CN) or multiclass (AD/FTD/CN).",
+        help="Dementia classification mode: binary (AD vs CN) or multiclass (CN/AD/FTD).",
+    )
+    parser.add_argument(
+        "--model",
+        choices=["rf", "logreg", "compare"],
+        default="logreg",
+        help="Dementia classifier family: 'logreg' (default), 'rf', or 'compare' (for --cv).",
     )
     parser.add_argument(
         "--limit",
@@ -314,40 +321,91 @@ def _run_seizure_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
         )
 
 
+def _fmt_metric(val: float) -> str:
+    return "  -   " if np.isnan(val) else f"{val:.4f}"
+
+
 def _print_dementia_metrics(title: str, metrics: dict[str, object]) -> None:
     mode = str(metrics["mode"])
     class_names: list[str] = list(metrics["class_names"])  # type: ignore[arg-type]
     cm = metrics["confusion_matrix"]
+    recalls: dict[str, float] = metrics["per_class_recall"]  # type: ignore[assignment]
+    recall_str = ", ".join(f"{cls}={recalls[cls]:.3f}" for cls in class_names)
+
     print(
         f"[{title}] Mode={mode} | {metrics['n_subjects']} subjects, "
         f"{metrics['n_windows']} clean 4s windows"
     )
     if mode == "binary":
         print(
-            f"  Window-level  -> ROC-AUC: {metrics['window_roc_auc']:.4f} | "
-            f"Bal Acc: {metrics['window_balanced_accuracy']:.4f} | "
-            f"F1: {metrics['window_f1']:.4f}"
+            f"  Window-level  -> ROC-AUC: {_fmt_metric(float(metrics['window_roc_auc']))} | "
+            f"Bal Acc: {_fmt_metric(float(metrics['window_balanced_accuracy']))} | "
+            f"F1: {_fmt_metric(float(metrics['window_f1']))}"
         )
         print(
             f"  Subject-level -> ROC-AUC: {metrics['subject_roc_auc']:.4f} | "
+            f"Acc: {metrics['subject_accuracy']:.4f} | "
             f"Bal Acc: {metrics['subject_balanced_accuracy']:.4f} | "
-            f"Sens (AD): {metrics['subject_sensitivity']:.4f} | "
-            f"Spec (CN): {metrics['subject_specificity']:.4f} | "
-            f"F1: {metrics['subject_f1']:.4f}"
+            f"Macro F1: {metrics['subject_macro_f1']:.4f} | "
+            f"Recall ({recall_str})"
         )
     else:
         print(
-            f"  Window-level  -> Macro F1: {metrics['window_macro_f1']:.4f} | "
-            f"Bal Acc: {metrics['window_balanced_accuracy']:.4f}"
+            f"  Window-level  -> OVR AUC: {_fmt_metric(float(metrics['window_roc_auc']))} | "
+            f"Bal Acc: {_fmt_metric(float(metrics['window_balanced_accuracy']))} | "
+            f"Macro F1: {_fmt_metric(float(metrics['window_macro_f1']))}"
         )
         print(
-            f"  Subject-level -> Macro F1: {metrics['subject_macro_f1']:.4f} | "
-            f"Bal Acc: {metrics['subject_balanced_accuracy']:.4f}"
+            f"  Subject-level -> OVR AUC: {metrics['subject_roc_auc']:.4f} | "
+            f"Acc: {metrics['subject_accuracy']:.4f} | "
+            f"Bal Acc: {metrics['subject_balanced_accuracy']:.4f} | "
+            f"Macro F1: {metrics['subject_macro_f1']:.4f} | "
+            f"Recall ({recall_str})"
         )
 
     print(f"  Subject Confusion Matrix (rows=true, cols=pred {class_names}):")
     for idx, row in enumerate(cm):  # type: ignore[arg-type]
         print(f"    {class_names[idx]:<4}: {list(map(int, row))}")
+
+
+def _print_dementia_comparison(report: dict[str, object]) -> None:
+    mode = str(report["mode"])
+    class_names: list[str] = list(report["class_names"])  # type: ignore[arg-type]
+    results: list[dict[str, object]] = list(report["results"])  # type: ignore[arg-type]
+    auc_col = "Subj OVR-AUC" if mode == "multiclass" else "Subj ROC-AUC"
+
+    print(
+        f"\n[dementia compare] {report['cv_name']} | Mode={mode} | "
+        f"{report['n_subjects']} subjects, {report['n_windows']} windows"
+    )
+    print(
+        f"  Model                  | Win AUC | Win BalAcc | {auc_col} | "
+        f"Subj Acc | Subj BalAcc | Subj Macro-F1"
+    )
+    print(
+        "  -----------------------+---------+------------+--------------+"
+        "----------+-------------+--------------"
+    )
+    for row in results:
+        print(
+            f"  {row['label']!s:<22} | "
+            f"{_fmt_metric(float(row['window_roc_auc'])):<7} | "
+            f"{_fmt_metric(float(row['window_balanced_accuracy'])):<10} | "
+            f"{float(row['subject_roc_auc']):<12.4f} | "
+            f"{float(row['subject_accuracy']):<8.4f} | "
+            f"{float(row['subject_balanced_accuracy']):<11.4f} | "
+            f"{float(row['subject_macro_f1']):.4f}"
+        )
+
+    for row in results:
+        recalls: dict[str, float] = row["per_class_recall"]  # type: ignore[assignment]
+        recall_str = ", ".join(f"{cls}={recalls[cls]:.3f}" for cls in class_names)
+        print(f"\n  {row['label']} -> Per-class Recall ({recall_str})")
+        if row.get("chosen_cs"):
+            print(f"    Nested tuned L2 C per fold: {row['chosen_cs']}")
+        print(f"    Subject Confusion Matrix {class_names}:")
+        for idx, cm_row in enumerate(row["confusion_matrix"]):  # type: ignore[arg-type]
+            print(f"      {class_names[idx]:<4}: {list(map(int, cm_row))}")
 
 
 def _stream_dementia_session(
@@ -357,11 +415,14 @@ def _stream_dementia_session(
     notch_freq: float,
     bundle: dict[str, object],
 ) -> None:
+    mode = str(bundle.get("mode", "binary"))
+    class_names: list[str] = list(bundle.get("class_names", ["CN", "AD"]))
     print(
         f"\n[dementia simulate-live] Session '{session_name}' "
-        f"({len(windows)} x 4s windows @ {fs:.0f} Hz):"
+        f"({len(windows)} x 4s windows @ {fs:.0f} Hz, mode={mode}):"
     )
-    probs: list[float] = []
+
+    prob_rows: list[list[float]] = []
     for idx in range(len(windows)):
         res = predict_dementia_window(
             windows[idx],
@@ -369,63 +430,98 @@ def _stream_dementia_session(
             notch_freq=notch_freq,
             model_bundle=bundle,
         )
-        probs.append(float(res["ad_probability"]))
-        cum_mean = float(np.mean(probs))
-        state = classify_dementia_probability(cum_mean)
+        proba_map: dict[str, float] = res["probabilities"]
+        prob_rows.append([float(proba_map.get(cls, 0.0)) for cls in class_names])
+        mean_vec = np.mean(prob_rows, axis=0)
+        mean_map = {cls: float(mean_vec[i]) for i, cls in enumerate(class_names)}
+
+        if mode == "binary":
+            cum_ad = mean_map.get("AD", 0.0)
+            state = classify_dementia_probability(cum_ad)
+            print(
+                f"  Win {idx + 1:02d} | Clean={res['is_clean']!s:<5} | "
+                f"Win P(AD)={res['ad_probability']:.4f} | "
+                f"Session Mean P(AD)={cum_ad:.4f} | State: {state}"
+            )
+        else:
+            state = classify_dementia_multiclass(mean_map)
+            prob_str = " ".join(f"P({c})={mean_map[c]:.3f}" for c in class_names)
+            print(
+                f"  Win {idx + 1:02d} | Clean={res['is_clean']!s:<5} | "
+                f"Mean {prob_str} | State: {state}"
+            )
+
+    final_vec = np.mean(prob_rows, axis=0)
+    final_map = {cls: float(final_vec[i]) for i, cls in enumerate(class_names)}
+    if mode == "binary":
+        final_ad = final_map.get("AD", 0.0)
+        final_state = classify_dementia_probability(final_ad)
         print(
-            f"  Win {idx + 1:02d} | Clean={res['is_clean']!s:<5} | "
-            f"Win P(AD)={res['ad_probability']:.4f} | "
-            f"Session Mean P(AD)={cum_mean:.4f} | State: {state}"
+            f"  => Final Screening Result ({session_name}): "
+            f"Mean P(AD)={final_ad:.4f} -> {final_state}"
         )
-    final_mean = float(np.mean(probs))
-    final_state = classify_dementia_probability(final_mean)
-    print(
-        f"  => Final Screening Result ({session_name}): "
-        f"Mean P(AD)={final_mean:.4f} -> {final_state}"
-    )
+    else:
+        final_state = classify_dementia_multiclass(final_map)
+        final_str = ", ".join(f"P({c})={final_map[c]:.4f}" for c in class_names)
+        print(
+            f"  => Final Screening Result ({session_name}): "
+            f"{final_str} -> {final_state}"
+        )
 
 
-def _run_dementia_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
-    bundle = load_dementia_model_bundle(DEMENTIA_MODEL_PATH)
+def _run_dementia_simulate_live(
+    mode: str,
+    model_type: str,
+    use_synthetic: bool,
+    notch_freq: float,
+) -> None:
+    resolved_model = "logreg" if model_type == "compare" else model_type
+    bundle = load_dementia_model_bundle(mode=mode, model_type=resolved_model)
+    bundle_mode = str(bundle.get("mode", mode))
     clips_path = DEMENTIA_LIVE_CLIPS_PATH
 
     if not use_synthetic and clips_path.exists():
         with np.load(clips_path, allow_pickle=False) as data:
             clip_fs = float(data["fs"])
+            clip_specs = [
+                ("cn_X", "cn_subject_id", "Real CN"),
+                ("ad_X", "ad_subject_id", "Real AD"),
+            ]
+            if bundle_mode == "multiclass":
+                clip_specs.append(("ftd_X", "ftd_subject_id", "Real FTD"))
+
             ran_any = False
-            if "cn_X" in data:
-                sid = str(data["cn_subject_id"]) if "cn_subject_id" in data else "CN"
-                _stream_dementia_session(
-                    f"Real CN ({sid})", data["cn_X"], clip_fs, notch_freq, bundle
-                )
-                ran_any = True
-            if "ad_X" in data:
-                sid = str(data["ad_subject_id"]) if "ad_subject_id" in data else "AD"
-                _stream_dementia_session(
-                    f"Real AD ({sid})", data["ad_X"], clip_fs, notch_freq, bundle
-                )
-                ran_any = True
+            for x_key, id_key, prefix in clip_specs:
+                if x_key in data:
+                    sid = str(data[id_key]) if id_key in data else prefix
+                    _stream_dementia_session(
+                        f"{prefix} ({sid})",
+                        data[x_key][:30],
+                        clip_fs,
+                        notch_freq,
+                        bundle,
+                    )
+                    ran_any = True
             if ran_any:
                 return
 
     reason = "--synthetic flag passed" if use_synthetic else f"{clips_path.name} missing"
     print(f"[dementia simulate-live] Using synthetic resting-state EEG ({reason})")
-    cn_wins = np.stack(
-        [
-            generate_synthetic_dementia_window("C", fs=DEMENTIA_TARGET_FS, seed=500 + i)
-            for i in range(15)
-        ],
-        axis=0,
-    )
-    ad_wins = np.stack(
-        [
-            generate_synthetic_dementia_window("A", fs=DEMENTIA_TARGET_FS, seed=600 + i)
-            for i in range(15)
-        ],
-        axis=0,
-    )
-    _stream_dementia_session("Synthetic Healthy (CN)", cn_wins, DEMENTIA_TARGET_FS, notch_freq, bundle)
-    _stream_dementia_session("Synthetic AD-like", ad_wins, DEMENTIA_TARGET_FS, notch_freq, bundle)
+    sessions = [("Synthetic Healthy (CN)", "C", 500), ("Synthetic AD-like", "A", 600)]
+    if bundle_mode == "multiclass":
+        sessions.append(("Synthetic FTD-like", "F", 700))
+
+    for title, grp, seed_base in sessions:
+        wins = np.stack(
+            [
+                generate_synthetic_dementia_window(
+                    grp, fs=DEMENTIA_TARGET_FS, seed=seed_base + i
+                )
+                for i in range(15)
+            ],
+            axis=0,
+        )
+        _stream_dementia_session(title, wins, DEMENTIA_TARGET_FS, notch_freq, bundle)
 
 
 def _run_seizure_task(args: argparse.Namespace, notch_freq: float) -> int:
@@ -492,44 +588,76 @@ def _run_dementia_task(args: argparse.Namespace, notch_freq: float) -> int:
         )
 
     if args.cv:
-        metrics = run_dementia_cv(
+        report = run_dementia_cv(
             processed_dir=DEMENTIA_PROCESSED_DIR,
             mode=args.mode,
+            model_type=args.model,
             loso=False,
         )
-        _print_dementia_metrics(f"dementia {metrics['cv_name']}", metrics)
+        if report.get("is_comparison"):
+            _print_dementia_comparison(report)
+        else:
+            _print_dementia_metrics(
+                f"dementia {report['cv_name']} ({report['label']})", report
+            )
 
     if args.loso:
-        metrics = run_dementia_cv(
+        report = run_dementia_cv(
             processed_dir=DEMENTIA_PROCESSED_DIR,
             mode=args.mode,
+            model_type=args.model,
             loso=True,
         )
-        _print_dementia_metrics(f"dementia {metrics['cv_name']}", metrics)
+        if report.get("is_comparison"):
+            _print_dementia_comparison(report)
+        else:
+            _print_dementia_metrics(
+                f"dementia {report['cv_name']} ({report['label']})", report
+            )
 
     if args.train:
-        bundle = train_dementia_model(
-            processed_dir=DEMENTIA_PROCESSED_DIR,
-            model_path=DEMENTIA_MODEL_PATH,
-            mode=args.mode,
-        )
-        clear_dementia_model_cache()
-        print(
-            f"[dementia train] Saved {bundle['model_name']} (mode={bundle['mode']}, "
-            f"train_subjects={len(bundle['train_subject_ids'])}, "
-            f"held_out_test_subjects={len(bundle['test_subject_ids'])}) "
-            f"to {DEMENTIA_MODEL_PATH}"
-        )
+        train_models = ["rf", "logreg"] if args.model == "compare" else [args.model]
+        for m_type in train_models:
+            out_path = get_dementia_model_path(mode=args.mode, model_type=m_type)
+            bundle = train_dementia_model(
+                processed_dir=DEMENTIA_PROCESSED_DIR,
+                model_path=out_path,
+                mode=args.mode,
+                model_type=m_type,
+            )
+            clear_dementia_model_cache()
+            c_info = (
+                f", tuned_C={bundle['tuned_C']}"
+                if bundle.get("tuned_C") is not None
+                else ""
+            )
+            print(
+                f"[dementia train] Saved {bundle['model_name']} "
+                f"(mode={bundle['mode']}{c_info}, "
+                f"train_subjects={len(bundle['train_subject_ids'])}, "
+                f"held_out_test_subjects={len(bundle['test_subject_ids'])}) "
+                f"to {out_path}"
+            )
 
     if args.evaluate:
-        metrics = evaluate_dementia_model(
-            processed_dir=DEMENTIA_PROCESSED_DIR,
-            model_path=DEMENTIA_MODEL_PATH,
-        )
-        _print_dementia_metrics("dementia evaluate (held-out 20%)", metrics)
+        eval_models = ["rf", "logreg"] if args.model == "compare" else [args.model]
+        for m_type in eval_models:
+            metrics = evaluate_dementia_model(
+                processed_dir=DEMENTIA_PROCESSED_DIR,
+                mode=args.mode,
+                model_type=m_type,
+            )
+            _print_dementia_metrics(
+                f"dementia evaluate ({m_type}, held-out 20%)", metrics
+            )
 
     if args.simulate_live:
-        _run_dementia_simulate_live(use_synthetic=args.synthetic, notch_freq=notch_freq)
+        _run_dementia_simulate_live(
+            mode=args.mode,
+            model_type=args.model,
+            use_synthetic=args.synthetic,
+            notch_freq=notch_freq,
+        )
 
     return 0
 

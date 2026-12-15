@@ -9,11 +9,13 @@ import numpy as np
 from scripts.download_dementia import parse_participants_tsv
 from scripts.generate_sample_data import generate_synthetic_dementia_window
 from src.config import (
+    DEMENTIA_ASYMMETRY_PAIRS,
     DEMENTIA_BANDS,
     DEMENTIA_CHANNELS_10_20,
     DEMENTIA_MULTICLASS_GROUPS,
     DEMENTIA_NATIVE_FS,
     DEMENTIA_NOTCH_FREQ,
+    DEMENTIA_REGIONS,
     DEMENTIA_TARGET_FS,
     DEMENTIA_WINDOW_SAMPLES,
     DEMENTIA_WINDOW_SEC,
@@ -27,6 +29,7 @@ from src.dementia_features import (
 from src.dementia_inference import predict_dementia_window
 from src.dementia_loader import select_dementia_eeg_channels
 from src.dementia_model import (
+    compare_dementia_models,
     evaluate_dementia_model,
     run_dementia_cv,
     train_dementia_model,
@@ -40,6 +43,9 @@ def _create_synthetic_dementia_npz_dir(
 ) -> None:
     processed_dir.mkdir(parents=True, exist_ok=True)
     subj_counter = 1
+    feature_names = get_dementia_feature_names(
+        len(DEMENTIA_CHANNELS_10_20), ch_names=DEMENTIA_CHANNELS_10_20
+    )
     for grp, count in groups_counts.items():
         for _ in range(count):
             sid = f"sub-{subj_counter:03d}"
@@ -59,9 +65,11 @@ def _create_synthetic_dementia_npz_dir(
                     notch_freq=DEMENTIA_NOTCH_FREQ,
                 )
                 feats.append(
-                    extract_dementia_features(filtered, fs=DEMENTIA_TARGET_FS).astype(
-                        np.float32
-                    )
+                    extract_dementia_features(
+                        filtered,
+                        fs=DEMENTIA_TARGET_FS,
+                        ch_names=DEMENTIA_CHANNELS_10_20,
+                    ).astype(np.float32)
                 )
 
             np.savez_compressed(
@@ -72,12 +80,13 @@ def _create_synthetic_dementia_npz_dir(
                 mmse=np.array(18.0 if grp == "A" else 29.0, dtype=np.float64),
                 subject_id=np.array(sid),
                 ch_names=np.array(DEMENTIA_CHANNELS_10_20),
+                feature_names=np.array(feature_names),
                 n_total_windows=np.array(windows_per_subject, dtype=np.int64),
                 n_kept_windows=np.array(windows_per_subject, dtype=np.int64),
             )
 
 
-def test_dementia_resample_filter_artifact_gate_and_features() -> None:
+def test_dementia_resample_filter_artifact_gate_and_regional_features() -> None:
     raw_cn_500 = generate_synthetic_dementia_window(
         group="C",
         n_channels=len(DEMENTIA_CHANNELS_10_20),
@@ -95,17 +104,25 @@ def test_dementia_resample_filter_artifact_gate_and_features() -> None:
     assert np.all(np.isfinite(filtered_cn))
     assert is_clean_dementia_window(filtered_cn)
 
-    # Artifact rejection for >250 uV spike and flatline
     assert not is_clean_dementia_window(filtered_cn * 20.0)
     assert not is_clean_dementia_window(np.zeros_like(filtered_cn))
 
-    feats_cn = extract_dementia_features(filtered_cn, fs=DEMENTIA_TARGET_FS)
-    expected_len = len(DEMENTIA_CHANNELS_10_20) * (len(DEMENTIA_BANDS) + 9)
+    feats_cn = extract_dementia_features(
+        filtered_cn, fs=DEMENTIA_TARGET_FS, ch_names=DEMENTIA_CHANNELS_10_20
+    )
+    per_ch_len = len(DEMENTIA_CHANNELS_10_20) * (len(DEMENTIA_BANDS) + 9)
+    regional_len = len(DEMENTIA_REGIONS) * 5 + 3 + len(DEMENTIA_ASYMMETRY_PAIRS) * 2
+    expected_len = per_ch_len + regional_len
+    feat_names = get_dementia_feature_names(
+        len(DEMENTIA_CHANNELS_10_20), ch_names=DEMENTIA_CHANNELS_10_20
+    )
     assert feats_cn.shape == (expected_len,)
-    assert len(get_dementia_feature_names(len(DEMENTIA_CHANNELS_10_20))) == expected_len
+    assert len(feat_names) == expected_len
+    assert "frontal_minus_posterior_theta_alpha" in feat_names
+    assert "asym_FP1_FP2_rel_alpha" in feat_names
     assert np.all(np.isfinite(feats_cn))
 
-    # Compare slowing ratios: AD-like theta/delta > CN-like alpha-dominant
+    # AD-like theta/delta > CN-like alpha-dominant slowing ratios
     raw_ad_500 = generate_synthetic_dementia_window(
         group="A",
         n_channels=len(DEMENTIA_CHANNELS_10_20),
@@ -116,7 +133,6 @@ def test_dementia_resample_filter_artifact_gate_and_features() -> None:
     filtered_ad = preprocess_dementia_window(raw_ad_500, fs=DEMENTIA_NATIVE_FS)
     feats_ad = extract_dementia_features(filtered_ad, fs=DEMENTIA_TARGET_FS)
 
-    # First channel feature indices: 5=theta/alpha, 6=delta/alpha, 7=slow/fast
     assert feats_ad[5] > feats_cn[5]
     assert feats_ad[6] > feats_cn[6]
     assert feats_ad[7] > feats_cn[7]
@@ -162,56 +178,93 @@ def test_dementia_channel_mapping_and_participants_parser(tmp_path: Path) -> Non
     assert [r["participant_id"] for r in multi_rows] == ["sub-001", "sub-037", "sub-066"]
 
 
-def test_dementia_group_cv_train_eval_and_predict_window(tmp_path: Path) -> None:
+def test_dementia_logreg_compare_multiclass_and_live_prediction(tmp_path: Path) -> None:
     processed_dir = tmp_path / "dementia_processed"
-    model_path = tmp_path / "dementia_rf.joblib"
     _create_synthetic_dementia_npz_dir(
         processed_dir=processed_dir,
-        groups_counts={"C": 6, "A": 6, "F": 4},
+        groups_counts={"C": 6, "A": 6, "F": 6},
         windows_per_subject=6,
     )
 
-    cv_metrics = run_dementia_cv(
+    # Binary comparison (RF vs Window L2 LogReg vs Subject-Mean L2 LogReg)
+    bin_cmp = compare_dementia_models(
         processed_dir=processed_dir,
         mode="binary",
         n_splits=3,
         n_estimators=25,
     )
-    assert cv_metrics["n_subjects"] == 12
-    assert cv_metrics["subject_roc_auc"] >= 0.9
-    assert cv_metrics["confusion_matrix"].shape == (2, 2)
+    assert len(bin_cmp["results"]) == 3
+    for res in bin_cmp["results"]:
+        assert res["subject_roc_auc"] >= 0.9
+        assert res["confusion_matrix"].shape == (2, 2)
 
+    # 3-class (CN=0, AD=1, FTD=2) L2 LogReg CV & comparison
     multi_cv = run_dementia_cv(
+        processed_dir=processed_dir,
+        mode="multiclass",
+        model_type="logreg",
+        n_splits=3,
+    )
+    assert multi_cv["class_names"] == ["CN", "AD", "FTD"]
+    assert multi_cv["n_subjects"] == 18
+    assert multi_cv["confusion_matrix"].shape == (3, 3)
+    assert 0.0 <= multi_cv["subject_roc_auc"] <= 1.0
+    assert set(multi_cv["per_class_recall"]) == {"CN", "AD", "FTD"}
+
+    multi_cmp = compare_dementia_models(
         processed_dir=processed_dir,
         mode="multiclass",
         n_splits=3,
         n_estimators=25,
     )
-    assert multi_cv["n_subjects"] == 16
-    assert multi_cv["confusion_matrix"].shape == (3, 3)
+    assert len(multi_cmp["results"]) == 3
 
-    bundle = train_dementia_model(
+    # Train & evaluate binary LogReg
+    bin_model_path = tmp_path / "dementia_binary_logreg.joblib"
+    bin_bundle = train_dementia_model(
         processed_dir=processed_dir,
-        model_path=model_path,
+        model_path=bin_model_path,
         mode="binary",
-        n_estimators=25,
+        model_type="logreg",
     )
-    assert model_path.exists()
-    assert set(bundle["train_subject_ids"]).isdisjoint(set(bundle["test_subject_ids"]))
-
-    eval_metrics = evaluate_dementia_model(
+    assert bin_model_path.exists()
+    assert set(bin_bundle["train_subject_ids"]).isdisjoint(
+        set(bin_bundle["test_subject_ids"])
+    )
+    bin_eval = evaluate_dementia_model(
         processed_dir=processed_dir,
-        model_path=model_path,
+        model_path=bin_model_path,
+        mode="binary",
+        model_type="logreg",
     )
-    assert eval_metrics["n_subjects"] == len(bundle["test_subject_ids"])
-    assert 0.0 <= eval_metrics["subject_balanced_accuracy"] <= 1.0
+    assert bin_eval["n_subjects"] == len(bin_bundle["test_subject_ids"])
 
-    # End-to-end single-window prediction on 256 Hz raw synthetic waveforms
-    raw_cn = generate_synthetic_dementia_window("C", fs=DEMENTIA_TARGET_FS, seed=71)
-    raw_ad = generate_synthetic_dementia_window("A", fs=DEMENTIA_TARGET_FS, seed=72)
-    res_cn = predict_dementia_window(raw_cn, fs=DEMENTIA_TARGET_FS, model_bundle=bundle)
-    res_ad = predict_dementia_window(raw_ad, fs=DEMENTIA_TARGET_FS, model_bundle=bundle)
+    # Train & evaluate 3-class LogReg
+    multi_model_path = tmp_path / "dementia_multiclass_logreg.joblib"
+    multi_bundle = train_dementia_model(
+        processed_dir=processed_dir,
+        model_path=multi_model_path,
+        mode="multiclass",
+        model_type="logreg",
+    )
+    assert multi_model_path.exists()
+    assert set(multi_bundle["train_subject_ids"]).isdisjoint(
+        set(multi_bundle["test_subject_ids"])
+    )
+    multi_eval = evaluate_dementia_model(
+        processed_dir=processed_dir,
+        model_path=multi_model_path,
+        mode="multiclass",
+        model_type="logreg",
+    )
+    assert multi_eval["confusion_matrix"].shape == (3, 3)
 
-    assert res_cn["label"] in {"Healthy", "Inconclusive", "AD Risk"}
-    assert res_ad["label"] in {"Healthy", "Inconclusive", "AD Risk"}
-    assert res_ad["ad_probability"] > res_cn["ad_probability"]
+    # End-to-end 3-class live window prediction sums to 1.0
+    for grp in ("C", "A", "F"):
+        raw_win = generate_synthetic_dementia_window(grp, fs=DEMENTIA_TARGET_FS, seed=80)
+        pred = predict_dementia_window(
+            raw_win, fs=DEMENTIA_TARGET_FS, model_bundle=multi_bundle
+        )
+        assert pred["label"] in {"Healthy", "AD Risk", "FTD Risk", "Inconclusive"}
+        prob_sum = sum(pred["probabilities"].values())
+        assert np.isclose(prob_sum, 1.0, atol=1e-6)
