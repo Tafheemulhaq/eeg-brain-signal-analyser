@@ -1,11 +1,13 @@
-"""Feature extraction for 2D [channels, samples] EEG windows."""
+"""Feature extraction and causal baseline-relative energy normalization."""
 
 from __future__ import annotations
+
+from collections import deque
 
 import numpy as np
 from scipy import integrate, signal
 
-from src.config import EEG_BANDS, TARGET_FS
+from src.config import BASELINE_WINDOW_COUNT, EEG_BANDS, TARGET_FS
 
 
 def _trapezoid(y: np.ndarray, x: np.ndarray) -> np.ndarray:
@@ -67,27 +69,65 @@ def extract_time_domain_features(window_array: np.ndarray) -> np.ndarray:
     return np.stack([line_length, variance, zero_crossings], axis=-1)
 
 
-def extract_energy_features(filtered_window: np.ndarray) -> np.ndarray:
-    """Extract pre-Z-score log-RMS and log line-length per channel.
-
-    Intended to be called on the bandpass+notch filtered window BEFORE Z-score
-    normalization so sudden ictal amplitude/energy increases are preserved.
-    Returns a flat 1D vector of shape [channels * 2].
-    """
+def compute_log_rms(filtered_window: np.ndarray) -> np.ndarray:
+    """Compute per-channel log10-RMS on a filtered (pre-Z-score) 2D EEG window."""
     arr = np.asarray(filtered_window, dtype=np.float64)
     if arr.ndim != 2:
         raise ValueError(
             f"Expected 2D array of shape [channels, samples], got shape {arr.shape}."
         )
     rms = np.sqrt(np.mean(np.square(arr), axis=-1))
-    log_rms = np.log10(rms + 1e-12)
+    return np.log10(rms + 1e-12)
 
-    diffs = np.diff(arr, axis=-1)
-    raw_ll = np.sum(np.abs(diffs), axis=-1) / max(1, arr.shape[-1] - 1)
-    log_ll = np.log10(raw_ll + 1e-12)
 
-    # Shape: [channels, 2] -> flattened [channels * 2]
-    return np.stack([log_rms, log_ll], axis=-1).reshape(-1)
+class CausalBaselineTracker:
+    """Causal rolling-median tracker for per-channel log-RMS energy.
+
+    Maintains up to ``window_size`` (default 150 windows = 5 minutes) of preceding
+    log-RMS vectors within the same recording so ``rel_log_rms[t]`` is strictly
+    causal (uses ``t-150 .. t-1``, never future windows) and invariant to constant
+    inter-patient resting voltage scaling.
+    """
+
+    def __init__(self, window_size: int = BASELINE_WINDOW_COUNT) -> None:
+        if window_size < 1:
+            raise ValueError("window_size must be >= 1.")
+        self.window_size = int(window_size)
+        self._history: deque[np.ndarray] = deque(maxlen=self.window_size)
+
+    def reset(self) -> None:
+        """Clear baseline history (must be called at each EDF recording boundary)."""
+        self._history.clear()
+
+    def seed(self, log_rms_history: np.ndarray) -> None:
+        """Seed the buffer with preceding log-RMS vectors [n_warmup, channels]."""
+        arr = np.asarray(log_rms_history, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"Expected 2D warmup log_rms array, got shape {arr.shape}."
+            )
+        self.reset()
+        for row in arr[-self.window_size :]:
+            self._history.append(row.copy())
+
+    def current_baseline(self) -> np.ndarray | None:
+        """Return the current per-channel causal median log-RMS, or None if empty."""
+        if not self._history:
+            return None
+        return np.median(np.stack(self._history, axis=0), axis=0)
+
+    def update(self, log_rms: np.ndarray) -> np.ndarray:
+        """Compute rel_log_rms = log_rms - baseline_median, then append log_rms."""
+        vec = np.asarray(log_rms, dtype=np.float64).reshape(-1)
+        baseline = self.current_baseline()
+        if baseline is None:
+            rel = np.zeros_like(vec)
+        else:
+            rel = vec - baseline
+        self._history.append(vec.copy())
+        return rel
 
 
 def extract_features(
@@ -95,9 +135,10 @@ def extract_features(
     fs: float = TARGET_FS,
     bands: dict[str, tuple[float, float]] = EEG_BANDS,
     pre_zscore_window: np.ndarray | None = None,
-    precomputed_energy: np.ndarray | None = None,
+    baseline_log_rms: np.ndarray | None = None,
+    precomputed_rel_energy: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Extract spectral, relative-power, time-domain, and log-energy features."""
+    """Extract Z-scored spectral/time-domain features plus causal rel_log_rms."""
     arr = np.asarray(window_array, dtype=np.float64)
     if arr.ndim != 2:
         raise ValueError(
@@ -110,21 +151,27 @@ def extract_features(
     temporal = extract_time_domain_features(arr)
     base_feats = np.concatenate([spectral, temporal], axis=-1).reshape(-1)
 
-    if precomputed_energy is not None:
-        energy = np.asarray(precomputed_energy, dtype=np.float64).reshape(-1)
+    if precomputed_rel_energy is not None:
+        rel_energy = np.asarray(precomputed_rel_energy, dtype=np.float64).reshape(-1)
     elif pre_zscore_window is not None:
-        energy = extract_energy_features(pre_zscore_window)
+        cur_log_rms = compute_log_rms(pre_zscore_window)
+        if baseline_log_rms is not None:
+            base = np.asarray(baseline_log_rms, dtype=np.float64).reshape(-1)
+            rel_energy = cur_log_rms - base
+        else:
+            # Graceful fallback for standalone single-window calls without history
+            rel_energy = np.zeros_like(cur_log_rms)
     else:
-        energy = extract_energy_features(arr)
+        rel_energy = np.zeros(arr.shape[0], dtype=np.float64)
 
-    return np.concatenate([base_feats, energy], axis=0)
+    return np.concatenate([base_feats, rel_energy], axis=0)
 
 
 def extract_features_batch(
     windows: np.ndarray,
     fs: float = TARGET_FS,
     bands: dict[str, tuple[float, float]] = EEG_BANDS,
-    energy_features: np.ndarray | None = None,
+    rel_energy_features: np.ndarray | None = None,
 ) -> np.ndarray:
     """Extract feature matrix [n_windows, n_features] from 3D [N, C, T] windows."""
     arr = np.asarray(windows, dtype=np.float64)
@@ -134,15 +181,17 @@ def extract_features_batch(
         )
     if arr.shape[0] == 0:
         return np.empty((0, 0), dtype=np.float64)
-    if energy_features is not None and len(energy_features) != len(arr):
+    if rel_energy_features is not None and len(rel_energy_features) != len(arr):
         raise ValueError(
-            f"energy_features length {len(energy_features)} does not match windows {len(arr)}."
+            f"rel_energy_features length {len(rel_energy_features)} does not match windows {len(arr)}."
         )
 
     rows = []
     for idx, win in enumerate(arr):
-        en = energy_features[idx] if energy_features is not None else None
-        rows.append(extract_features(win, fs=fs, bands=bands, precomputed_energy=en))
+        rel = rel_energy_features[idx] if rel_energy_features is not None else None
+        rows.append(
+            extract_features(win, fs=fs, bands=bands, precomputed_rel_energy=rel)
+        )
     return np.vstack(rows)
 
 
@@ -161,6 +210,5 @@ def get_feature_names(
         for feat in per_ch:
             names.append(f"ch{ch_idx:02d}_{feat}")
     for ch_idx in range(n_channels):
-        names.append(f"ch{ch_idx:02d}_log_rms")
-        names.append(f"ch{ch_idx:02d}_log_line_length")
+        names.append(f"ch{ch_idx:02d}_rel_log_rms")
     return names

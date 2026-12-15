@@ -14,14 +14,11 @@ from scripts.generate_sample_data import (
 from src.config import (
     ALL_SUBJECTS,
     DEFAULT_MODEL_PATH,
-    INCONCLUSIVE_LOW,
-    MIN_CONSECUTIVE_WINDOWS,
     NATIVE_FS,
     NOTCH_FREQ,
     PROCESSED_DIR,
     RAW_CHBMIT_DIR,
     RECOMMENDED_THRESHOLD,
-    SMOOTH_WINDOW,
     TEST_SUBJECTS,
     TRAIN_SUBJECTS,
     WINDOW_SEC,
@@ -31,10 +28,9 @@ from src.data_loader import (
     preprocess_subjects,
 )
 from src.inference import (
-    TemporalSmoother,
+    StreamingSeizureDetector,
     clear_model_cache,
     load_model_bundle,
-    predict_window,
 )
 from src.model import evaluate_model, run_loso_cv, train_model
 
@@ -187,17 +183,9 @@ def _run_loso() -> None:
 
 def _run_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
     bundle = load_model_bundle(DEFAULT_MODEL_PATH)
-    threshold = float(bundle.get("recommended_threshold", RECOMMENDED_THRESHOLD))
-    low_thr = float(bundle.get("inconclusive_low", INCONCLUSIVE_LOW))
-    smooth_win = int(bundle.get("smooth_window", SMOOTH_WINDOW))
-    min_consec = int(bundle.get("min_consecutive", MIN_CONSECUTIVE_WINDOWS))
-
-    smoother = TemporalSmoother(
-        window_size=smooth_win,
-        threshold=threshold,
-        inconclusive_low=low_thr,
-        min_consecutive=min_consec,
-    )
+    detector = StreamingSeizureDetector(model_bundle=bundle)
+    threshold = detector.smoother.threshold
+    min_consec = detector.smoother.min_consecutive
 
     test_subject = TEST_SUBJECTS[0]
     test_npz = PROCESSED_DIR / f"{test_subject}.npz"
@@ -211,10 +199,17 @@ def _run_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
             clip_fs = float(live_clip["fs"])  # type: ignore[arg-type]
             rec_ids: np.ndarray = live_clip["recording_ids"]  # type: ignore[assignment]
             timestamps: np.ndarray = live_clip["timestamps"]  # type: ignore[assignment]
+            warmup: np.ndarray | None = live_clip.get("warmup_log_rms")  # type: ignore[assignment]
+
+            warmup_len = 0
+            if warmup is not None and len(warmup) > 0:
+                detector.seed_baseline(warmup)
+                warmup_len = len(warmup)
 
             print(
                 f"[simulate-live] Streaming {len(raw_clip)} raw {clip_fs:.0f} Hz EEG windows "
-                f"from {test_npz.name} ({rec_ids[0]}, thr={threshold:.2f}, min_consec={min_consec})"
+                f"from {test_npz.name} ({rec_ids[0]}, warmup={warmup_len} windows, "
+                f"thr={threshold:.2f}, min_consec={min_consec})"
             )
             prev_rec: str | None = None
             prev_ts: float | None = None
@@ -226,25 +221,22 @@ def _run_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
                     cur_rec != prev_rec
                     or (prev_ts is not None and (cur_ts - prev_ts) > (WINDOW_SEC + 1e-6))
                 ):
-                    smoother.reset()
+                    detector.reset()
                 prev_rec = cur_rec
                 prev_ts = cur_ts
 
-                result = predict_window(
+                res = detector.process_window(
                     raw_clip[step],
                     fs=clip_fs,
                     notch_freq=notch_freq,
-                    model_bundle=bundle,
-                    preprocessed=False,
                 )
-                smoothed = smoother.update(result["probability"])
                 truth = "Seizure" if y_clip[step] == 1 else "Normal"
                 print(
                     f"  Win {step + 1:02d} | {cur_rec} @ {cur_ts:6.1f}s | "
                     f"Truth: {truth:<7} | "
-                    f"Raw P={smoothed['raw_probability']:.4f} | "
-                    f"Smooth P={smoothed['smoothed_probability']:.4f} | "
-                    f"State: {smoothed['state']}"
+                    f"Raw P={res['raw_probability']:.4f} | "
+                    f"Smooth P={res['smoothed_probability']:.4f} | "
+                    f"State: {res['state']}"
                 )
             return
 
@@ -260,20 +252,17 @@ def _run_simulate_live(use_synthetic: bool, notch_freq: float) -> None:
             fs=NATIVE_FS,
             seed=100 + step,
         )
-        result = predict_window(
+        res = detector.process_window(
             raw_window,
             fs=NATIVE_FS,
             notch_freq=notch_freq,
-            model_bundle=bundle,
-            preprocessed=False,
         )
-        smoothed = smoother.update(result["probability"])
         truth = "Seizure" if is_seizure else "Normal"
         print(
             f"  Win {step:02d} | Truth: {truth:<7} | "
-            f"Raw P={smoothed['raw_probability']:.4f} | "
-            f"Smooth P={smoothed['smoothed_probability']:.4f} | "
-            f"State: {smoothed['state']}"
+            f"Raw P={res['raw_probability']:.4f} | "
+            f"Smooth P={res['smoothed_probability']:.4f} | "
+            f"State: {res['state']}"
         )
 
 
