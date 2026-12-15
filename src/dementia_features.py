@@ -79,9 +79,7 @@ def _compute_regional_and_asymmetry_features(
     for reg_name, reg_channels in DEMENTIA_REGIONS.items():
         idxs = [name_to_idx[c] for c in reg_channels if c in name_to_idx]
         if not idxs:
-            raise ValueError(
-                f"Cannot compute regional features for '{reg_name}'; channels {ch_names} missing."
-            )
+            continue
         mean_delta = float(np.mean(rel_powers[idxs, 0]))
         mean_theta = float(np.mean(rel_powers[idxs, 1]))
         mean_alpha = float(np.mean(rel_powers[idxs, 2]))
@@ -100,21 +98,21 @@ def _compute_regional_and_asymmetry_features(
         )
 
     # Anterior-to-posterior gradients (FTD vs AD differentiators)
-    frontal = region_means["frontal"]
-    posterior = region_means["posterior"]
-    gradients = [
-        frontal["theta_alpha"] - posterior["theta_alpha"],
-        frontal["rel_delta"] - posterior["rel_delta"],
-        posterior["rel_alpha"] - frontal["rel_alpha"],
-    ]
+    gradients: list[float] = []
+    if "frontal" in region_means and "posterior" in region_means:
+        frontal = region_means["frontal"]
+        posterior = region_means["posterior"]
+        gradients = [
+            frontal["theta_alpha"] - posterior["theta_alpha"],
+            frontal["rel_delta"] - posterior["rel_delta"],
+            posterior["rel_alpha"] - frontal["rel_alpha"],
+        ]
 
-    # Left-right homologous hemispheric asymmetry
+    # Left-right homologous hemispheric asymmetry (adapts to available channel pairs)
     asymmetries: list[float] = []
     for left_ch, right_ch in DEMENTIA_ASYMMETRY_PAIRS:
         if left_ch not in name_to_idx or right_ch not in name_to_idx:
-            raise ValueError(
-                f"Missing homologous channel pair ({left_ch}, {right_ch}) in {ch_names}."
-            )
+            continue
         l_idx = name_to_idx[left_ch]
         r_idx = name_to_idx[right_ch]
 
@@ -305,20 +303,26 @@ def get_dementia_feature_names(
         for feat in per_ch:
             names.append(f"{ch_label}_{feat}")
 
-    for reg_name in DEMENTIA_REGIONS:
-        for stat in ("rel_delta", "rel_theta", "rel_alpha", "rel_beta", "theta_alpha"):
-            names.append(f"reg_{reg_name}_{stat}")
+    present_set = {str(ch).strip().upper() for ch in ch_names[:n_channels]}
+    present_regions: list[str] = []
+    for reg_name, reg_channels in DEMENTIA_REGIONS.items():
+        if any(ch in present_set for ch in reg_channels):
+            present_regions.append(reg_name)
+            for stat in ("rel_delta", "rel_theta", "rel_alpha", "rel_beta", "theta_alpha"):
+                names.append(f"reg_{reg_name}_{stat}")
 
-    names.extend(
-        [
-            "frontal_minus_posterior_theta_alpha",
-            "frontal_minus_posterior_delta",
-            "posterior_minus_frontal_alpha",
-        ]
-    )
+    if "frontal" in present_regions and "posterior" in present_regions:
+        names.extend(
+            [
+                "frontal_minus_posterior_theta_alpha",
+                "frontal_minus_posterior_delta",
+                "posterior_minus_frontal_alpha",
+            ]
+        )
 
     for left_ch, right_ch in DEMENTIA_ASYMMETRY_PAIRS:
-        names.append(f"asym_{left_ch}_{right_ch}_rel_alpha")
-        names.append(f"asym_{left_ch}_{right_ch}_theta_alpha")
+        if left_ch in present_set and right_ch in present_set:
+            names.append(f"asym_{left_ch}_{right_ch}_rel_alpha")
+            names.append(f"asym_{left_ch}_{right_ch}_theta_alpha")
 
     return names

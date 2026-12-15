@@ -12,11 +12,15 @@ import numpy as np
 from src.config import (
     BASELINE_WINDOW_COUNT,
     COMMON_BIPOLAR_CHANNELS,
+    DEFAULT_MODEL_PATH,
     NATIVE_FS,
     NOTCH_FREQ,
     PROCESSED_DIR,
     RANDOM_STATE,
     RAW_CHBMIT_DIR,
+    SEIZURE_8CH_BIPOLAR_CHANNELS,
+    SEIZURE_8CH_MODEL_PATH,
+    SEIZURE_8CH_PROCESSED_DIR,
     SEIZURE_BUFFER_SEC,
     TARGET_FS,
     TRAIN_NON_SEIZURE_RATIO,
@@ -27,7 +31,26 @@ from src.features import (
     compute_log_rms,
     extract_features,
 )
+from src.montage import derive_chbmit_8ch_bipolar
 from src.preprocess import preprocess_window_with_filtered
+
+
+def get_seizure_processed_dir(montage: str = "full") -> Path:
+    """Return processed directory for 'full' (18-ch) or '8ch' seizure montage."""
+    if montage == "8ch":
+        return SEIZURE_8CH_PROCESSED_DIR
+    if montage == "full":
+        return PROCESSED_DIR
+    raise ValueError(f"Unsupported montage '{montage}'. Choose 'full' or '8ch'.")
+
+
+def get_seizure_model_path(montage: str = "full") -> Path:
+    """Return model path for 'full' (18-ch) or '8ch' seizure montage."""
+    if montage == "8ch":
+        return SEIZURE_8CH_MODEL_PATH
+    if montage == "full":
+        return DEFAULT_MODEL_PATH
+    raise ValueError(f"Unsupported montage '{montage}'. Choose 'full' or '8ch'.")
 
 _FILE_RE = re.compile(r"^File\s+Name:\s*(.+?\.edf)\s*$", re.IGNORECASE)
 _SEIZURE_START_RE = re.compile(
@@ -186,6 +209,7 @@ def _extract_live_clip_from_edf(
     log_rms_history: list[np.ndarray],
     max_windows: int = 26,
     baseline_windows: int = BASELINE_WINDOW_COUNT,
+    montage: str = "full",
 ) -> dict[str, np.ndarray]:
     """Extract a raw [N, channels, samples] clip plus preceding warmup log-RMS."""
     s_start, s_end = min(seizures, key=lambda pair: pair[1] - pair[0])
@@ -210,7 +234,11 @@ def _extract_live_clip_from_edf(
             log_rms_history[warmup_start_idx:clip_start_idx], axis=0
         ).astype(np.float32)
     else:
-        n_ch = len(picks)
+        n_ch = (
+            len(SEIZURE_8CH_BIPOLAR_CHANNELS)
+            if montage == "8ch"
+            else len(picks)
+        )
         warmup_log_rms = np.empty((0, n_ch), dtype=np.float32)
 
     raw_windows: list[np.ndarray] = []
@@ -224,6 +252,8 @@ def _extract_live_clip_from_edf(
         if stop_idx > total_samples:
             break
         chunk = raw.get_data(picks=picks, start=start_idx, stop=stop_idx)
+        if montage == "8ch":
+            chunk = derive_chbmit_8ch_bipolar(chunk, COMMON_BIPOLAR_CHANNELS)
         raw_windows.append(chunk.astype(np.float32))
         clip_labels.append(_window_seizure_label(t, t + WINDOW_SEC, seizures))
         clip_timestamps.append(float(t))
@@ -246,6 +276,7 @@ def _extract_continuous_features_from_single_edf(
     buffer_sec: float = SEIZURE_BUFFER_SEC,
     baseline_windows: int = BASELINE_WINDOW_COUNT,
     capture_live_clip: bool = False,
+    montage: str = "full",
 ) -> tuple[
     list[np.ndarray],
     list[int],
@@ -280,6 +311,9 @@ def _extract_continuous_features_from_single_edf(
             if stop_idx > total_samples:
                 break
             chunk = raw.get_data(picks=picks, start=start_idx, stop=stop_idx)
+            if montage == "8ch":
+                # Strict time-domain Kirchhoff derivation before any DSP/filtering
+                chunk = derive_chbmit_8ch_bipolar(chunk, COMMON_BIPOLAR_CHANNELS)
             processed, filtered = preprocess_window_with_filtered(
                 chunk,
                 fs=fs,
@@ -313,6 +347,7 @@ def _extract_continuous_features_from_single_edf(
                 edf_name=edf_path.name,
                 log_rms_history=log_rms_history,
                 baseline_windows=baseline_windows,
+                montage=montage,
             )
 
         return features, labels, in_buffer, timestamps, recording_ids, live_clip
@@ -325,18 +360,19 @@ def _extract_continuous_features_from_single_edf(
 def process_subject(
     subject: str,
     raw_dir: Path = RAW_CHBMIT_DIR,
-    processed_dir: Path = PROCESSED_DIR,
+    processed_dir: Path | None = None,
     is_train: bool = True,
     notch_freq: float | None = NOTCH_FREQ,
     include_live_clip: bool | None = None,
+    montage: str = "full",
 ) -> Path:
     """Stream all seizure EDFs for one subject and save compact continuous features (.npz)."""
     subject_dir = Path(raw_dir) / subject
     summary_path = subject_dir / f"{subject}-summary.txt"
     if not summary_path.exists():
         raise FileNotFoundError(
-            f"Missing summary file for {subject}: {summary_path}. "
-            "Run scripts/download_chbmit.py first."
+            f"Missing summary file for {subject} at {summary_path}. "
+            f"Place raw CHB-MIT files in {Path(raw_dir)} or run scripts/download_chbmit.py."
         )
 
     annotations = parse_summary_file(summary_path)
@@ -366,6 +402,7 @@ def process_subject(
             buffer_sec=SEIZURE_BUFFER_SEC,
             baseline_windows=BASELINE_WINDOW_COUNT,
             capture_live_clip=want_clip and (live_clip_payload is None),
+            montage=montage,
         )
         all_features.extend(feats)
         all_labels.extend(lbls)
@@ -381,23 +418,28 @@ def process_subject(
             event_ends.append(float(s_end))
 
     if not all_features:
-        raise RuntimeError(
-            f"No continuous windows extracted for {subject} in {subject_dir}."
+        raise FileNotFoundError(
+            f"No seizure .edf recordings found for {subject} in {subject_dir}. "
+            "Run scripts/download_chbmit.py first."
         )
 
     x_feat = np.stack(all_features, axis=0).astype(np.float32)
     y_data = np.array(all_labels, dtype=np.int64)
     in_buf = np.array(all_in_buffer, dtype=bool)
     non_seizure_hours = (int(np.sum(y_data == 0)) * WINDOW_SEC) / 3600.0
+    channel_list = (
+        SEIZURE_8CH_BIPOLAR_CHANNELS if montage == "8ch" else COMMON_BIPOLAR_CHANNELS
+    )
 
     payload: dict[str, np.ndarray] = {
         "X_feat": x_feat,
         "y": y_data,
         "in_buffer": in_buf,
         "fs": np.array(TARGET_FS, dtype=np.int64),
-        "n_channels": np.array(len(COMMON_BIPOLAR_CHANNELS), dtype=np.int64),
+        "n_channels": np.array(len(channel_list), dtype=np.int64),
+        "montage": np.array(montage),
         "subject": np.array(subject),
-        "channels": np.array(COMMON_BIPOLAR_CHANNELS),
+        "channels": np.array(channel_list),
         "safe_hours": np.array(non_seizure_hours, dtype=np.float64),
         "is_continuous": np.array(True),
         "recording_ids": np.array(all_recordings),
@@ -409,9 +451,13 @@ def process_subject(
     if live_clip_payload is not None:
         payload.update(live_clip_payload)
 
-    processed_dir = Path(processed_dir)
-    processed_dir.mkdir(parents=True, exist_ok=True)
-    out_path = processed_dir / f"{subject}.npz"
+    target_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_seizure_processed_dir(montage)
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"{subject}.npz"
     np.savez_compressed(out_path, **payload)
     return out_path
 
@@ -420,8 +466,9 @@ def preprocess_subjects(
     subjects: list[str],
     train_subjects: list[str] | None = None,
     raw_dir: Path = RAW_CHBMIT_DIR,
-    processed_dir: Path = PROCESSED_DIR,
+    processed_dir: Path | None = None,
     notch_freq: float | None = NOTCH_FREQ,
+    montage: str = "full",
 ) -> list[Path]:
     """Stream-preprocess all subjects sequentially into compact continuous .npz files."""
     saved: list[Path] = []
@@ -434,6 +481,7 @@ def preprocess_subjects(
             is_train=subject in train_set,
             notch_freq=notch_freq,
             include_live_clip=(subject == "chb08" or subject not in train_set),
+            montage=montage,
         )
         saved.append(out_path)
     return saved
@@ -650,6 +698,8 @@ def load_processed_split_details(
 
 __all__ = [
     "NATIVE_FS",
+    "get_seizure_model_path",
+    "get_seizure_processed_dir",
     "is_valid_eeg_channel",
     "load_processed_split_details",
     "load_processed_subject_details",

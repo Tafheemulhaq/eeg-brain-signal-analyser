@@ -15,7 +15,6 @@ from sklearn.model_selection import StratifiedKFold
 from src.config import (
     ALARM_REFRACTORY_SEC,
     ALL_SUBJECTS,
-    DEFAULT_MODEL_PATH,
     INCONCLUSIVE_LOW,
     MIN_CONSECUTIVE_WINDOWS,
     NOTCH_FREQ,
@@ -32,7 +31,12 @@ from src.config import (
     TRAIN_SUBJECTS,
     WINDOW_SEC,
 )
-from src.data_loader import load_processed_split_details, sample_training_fold
+from src.data_loader import (
+    get_seizure_model_path,
+    get_seizure_processed_dir,
+    load_processed_split_details,
+    sample_training_fold,
+)
 from src.features import get_feature_names
 from src.inference import apply_consecutive_threshold, smooth_probabilities
 
@@ -69,16 +73,27 @@ def fit_calibrated_rf(
 
 def train_model(
     train_subjects: list[str] = TRAIN_SUBJECTS,
-    processed_dir: Path = PROCESSED_DIR,
-    model_path: Path = DEFAULT_MODEL_PATH,
+    processed_dir: Path | None = None,
+    model_path: Path | None = None,
     n_estimators: int = 200,
     non_seizure_ratio: int = TRAIN_NON_SEIZURE_RATIO,
     random_state: int = RANDOM_STATE,
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Train a calibrated Random Forest on 1:N sampled training subjects and save it."""
+    resolved_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_seizure_processed_dir(montage)
+    )
+    resolved_model_path = (
+        Path(model_path)
+        if model_path is not None
+        else get_seizure_model_path(montage)
+    )
     x_features, y_train, n_channels = sample_training_fold(
         train_subjects=train_subjects,
-        processed_dir=processed_dir,
+        processed_dir=resolved_dir,
         non_seizure_ratio=non_seizure_ratio,
         seed=random_state,
     )
@@ -91,7 +106,8 @@ def train_model(
 
     bundle: dict[str, Any] = {
         "model": calibrated,
-        "model_name": "seizure_rf",
+        "model_name": "seizure_rf" if montage == "full" else "seizure_rf_8ch",
+        "montage": montage,
         "target_fs": TARGET_FS,
         "n_channels": n_channels,
         "feature_names": get_feature_names(n_channels),
@@ -105,9 +121,8 @@ def train_model(
         "train_subjects": list(train_subjects),
     }
 
-    model_path = Path(model_path)
-    model_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(bundle, model_path)
+    resolved_model_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, resolved_model_path)
     return bundle
 
 
@@ -348,22 +363,32 @@ def evaluate_continuous_subject(
 
 def evaluate_model(
     test_subjects: list[str] = TEST_SUBJECTS,
-    processed_dir: Path = PROCESSED_DIR,
-    model_path: Path = DEFAULT_MODEL_PATH,
+    processed_dir: Path | None = None,
+    model_path: Path | None = None,
     threshold: float | None = None,
     sweep_thresholds: tuple[float, ...] = THRESHOLD_SWEEP,
     smooth_window: int | None = None,
     min_consecutive: int | None = None,
     refractory_sec: float | None = None,
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Evaluate the saved model on continuous held-out test subject(s)."""
-    model_path = Path(model_path)
-    if not model_path.exists():
+    resolved_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_seizure_processed_dir(montage)
+    )
+    resolved_model_path = (
+        Path(model_path)
+        if model_path is not None
+        else get_seizure_model_path(montage)
+    )
+    if not resolved_model_path.exists():
         raise FileNotFoundError(
-            f"Trained model not found at {model_path}. Run --train first."
+            f"Trained model not found at {resolved_model_path}. Run --train first."
         )
 
-    bundle = joblib.load(model_path)
+    bundle = joblib.load(resolved_model_path)
     clf = bundle["model"]
     active_threshold = float(
         threshold
@@ -389,7 +414,7 @@ def evaluate_model(
     return evaluate_continuous_subject(
         clf=clf,
         test_subjects=test_subjects,
-        processed_dir=processed_dir,
+        processed_dir=resolved_dir,
         threshold=active_threshold,
         sweep_thresholds=sweep_thresholds,
         smooth_window=active_smooth,
@@ -400,7 +425,7 @@ def evaluate_model(
 
 def run_loso_cv(
     subjects: list[str] = ALL_SUBJECTS,
-    processed_dir: Path = PROCESSED_DIR,
+    processed_dir: Path | None = None,
     threshold: float = RECOMMENDED_THRESHOLD,
     smooth_window: int = SMOOTH_WINDOW,
     min_consecutive: int = MIN_CONSECUTIVE_WINDOWS,
@@ -408,17 +433,23 @@ def run_loso_cv(
     non_seizure_ratio: int = TRAIN_NON_SEIZURE_RATIO,
     n_estimators: int = 200,
     random_state: int = RANDOM_STATE,
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Run Leave-One-Subject-Out CV across all subjects at a fixed threshold."""
     if len(subjects) < 2:
         raise ValueError("LOSO CV requires at least 2 subjects.")
 
+    resolved_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_seizure_processed_dir(montage)
+    )
     folds: list[dict[str, Any]] = []
     for held_out in subjects:
         train_subs = [s for s in subjects if s != held_out]
         x_train, y_train, _ = sample_training_fold(
             train_subjects=train_subs,
-            processed_dir=processed_dir,
+            processed_dir=resolved_dir,
             non_seizure_ratio=non_seizure_ratio,
             seed=random_state,
         )
@@ -431,7 +462,7 @@ def run_loso_cv(
         fold_metrics = evaluate_continuous_subject(
             clf=clf,
             test_subjects=[held_out],
-            processed_dir=processed_dir,
+            processed_dir=resolved_dir,
             threshold=threshold,
             sweep_thresholds=(threshold,),
             smooth_window=smooth_window,
