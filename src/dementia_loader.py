@@ -11,6 +11,8 @@ import mne
 import numpy as np
 
 from src.config import (
+    DEMENTIA_8CH_LIVE_CLIPS_PATH,
+    DEMENTIA_8CH_PROCESSED_DIR,
     DEMENTIA_BINARY_GROUPS,
     DEMENTIA_CHANNELS_10_20,
     DEMENTIA_LIVE_CLIPS_PATH,
@@ -21,6 +23,7 @@ from src.config import (
     DEMENTIA_PROCESSED_DIR,
     DEMENTIA_TARGET_FS,
     DEMENTIA_WINDOW_SEC,
+    HEADSET_8CH_ELECTRODES,
     RAW_ON004504_DIR,
 )
 from src.dementia_features import (
@@ -29,7 +32,26 @@ from src.dementia_features import (
     is_clean_dementia_window,
     preprocess_dementia_window,
 )
+from src.montage import select_dementia_8ch_referential
 from src.preprocess import resample_window
+
+
+def get_dementia_processed_dir(montage: str = "full") -> Path:
+    """Return processed directory for 'full' (19-ch) or '8ch' dementia montage."""
+    if montage == "8ch":
+        return DEMENTIA_8CH_PROCESSED_DIR
+    if montage == "full":
+        return DEMENTIA_PROCESSED_DIR
+    raise ValueError(f"Unsupported montage '{montage}'. Choose 'full' or '8ch'.")
+
+
+def get_dementia_live_clips_path(montage: str = "full") -> Path:
+    """Return live_clips.npz path for 'full' or '8ch' dementia montage."""
+    if montage == "8ch":
+        return DEMENTIA_8CH_LIVE_CLIPS_PATH
+    if montage == "full":
+        return DEMENTIA_LIVE_CLIPS_PATH
+    raise ValueError(f"Unsupported montage '{montage}'. Choose 'full' or '8ch'.")
 
 _ALIAS_TO_10_20 = {
     "T7": "T3",
@@ -112,25 +134,36 @@ def process_dementia_subject(
     group: str,
     mmse: float,
     set_path: Path,
-    processed_dir: Path = DEMENTIA_PROCESSED_DIR,
+    processed_dir: Path | None = None,
     notch_freq: float | None = DEMENTIA_NOTCH_FREQ,
     capture_clip_windows: int = 0,
+    montage: str = "full",
 ) -> tuple[Path, np.ndarray | None]:
     """Stream one EEGLAB .set recording, extract resting features, and free RAM."""
+    canonical_channels = (
+        list(HEADSET_8CH_ELECTRODES)
+        if montage == "8ch"
+        else list(DEMENTIA_CHANNELS_10_20)
+    )
     raw = mne.io.read_raw_eeglab(set_path, preload=True, verbose=False)
     try:
         fs = float(raw.info["sfreq"])
-        selected = select_dementia_eeg_channels(raw.ch_names)
-        if len(selected) < len(DEMENTIA_CHANNELS_10_20):
-            missing = set(DEMENTIA_CHANNELS_10_20) - {c for _, c in selected}
-            raise ValueError(
-                f"{set_path.name} missing 10-20 channels: {sorted(missing)}"
+        if montage == "8ch":
+            raw_all_uv = raw.get_data() * 1e6
+            data_uv = select_dementia_8ch_referential(raw_all_uv, raw.ch_names)
+            del raw_all_uv
+        else:
+            selected = select_dementia_eeg_channels(
+                raw.ch_names, canonical_channels=canonical_channels
             )
-
-        pick_names = [orig for orig, _ in selected]
-        picks = mne.pick_channels(raw.ch_names, include=pick_names, ordered=True)
-        # Convert MNE Volts -> microvolts (uV)
-        data_uv = raw.get_data(picks=picks) * 1e6
+            if len(selected) < len(canonical_channels):
+                missing = set(canonical_channels) - {c for _, c in selected}
+                raise ValueError(
+                    f"{set_path.name} missing 10-20 channels: {sorted(missing)}"
+                )
+            pick_names = [orig for orig, _ in selected]
+            picks = mne.pick_channels(raw.ch_names, include=pick_names, ordered=True)
+            data_uv = raw.get_data(picks=picks) * 1e6
     finally:
         raw.close()
         del raw
@@ -168,7 +201,7 @@ def process_dementia_subject(
                 extract_dementia_features(
                     filtered,
                     fs=DEMENTIA_TARGET_FS,
-                    ch_names=DEMENTIA_CHANNELS_10_20,
+                    ch_names=canonical_channels,
                 ).astype(np.float32)
             )
             if capture_clip_windows > 0 and len(raw_clips_256) < capture_clip_windows:
@@ -189,7 +222,7 @@ def process_dementia_subject(
                 extract_dementia_features(
                     filtered,
                     fs=DEMENTIA_TARGET_FS,
-                    ch_names=DEMENTIA_CHANNELS_10_20,
+                    ch_names=canonical_channels,
                 ).astype(np.float32)
             )
             if capture_clip_windows > 0 and len(raw_clips_256) < capture_clip_windows:
@@ -201,12 +234,16 @@ def process_dementia_subject(
     x_feat = np.stack(feats, axis=0).astype(np.float32)
     label_val = DEMENTIA_MULTICLASS_GROUPS.get(group, -1)
     feature_names = get_dementia_feature_names(
-        len(DEMENTIA_CHANNELS_10_20), ch_names=DEMENTIA_CHANNELS_10_20
+        len(canonical_channels), ch_names=canonical_channels
     )
 
-    processed_dir = Path(processed_dir)
-    processed_dir.mkdir(parents=True, exist_ok=True)
-    out_path = processed_dir / f"{subject_id}.npz"
+    target_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_dementia_processed_dir(montage)
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"{subject_id}.npz"
     np.savez_compressed(
         out_path,
         X_feat=x_feat,
@@ -214,7 +251,8 @@ def process_dementia_subject(
         group=np.array(group),
         mmse=np.array(mmse, dtype=np.float64),
         subject_id=np.array(subject_id),
-        ch_names=np.array(DEMENTIA_CHANNELS_10_20),
+        montage=np.array(montage),
+        ch_names=np.array(canonical_channels),
         feature_names=np.array(feature_names),
         n_total_windows=np.array(n_total_windows, dtype=np.int64),
         n_kept_windows=np.array(len(feats), dtype=np.int64),
@@ -226,7 +264,7 @@ def process_dementia_subject(
         else None
     )
     print(
-        f"  [preprocess] {subject_id} (Group={group}, MMSE={mmse:.0f}): "
+        f"  [preprocess:{montage}] {subject_id} (Group={group}, MMSE={mmse:.0f}): "
         f"kept {len(feats)}/{n_total_windows} clean 4s windows"
     )
     return out_path, clip_arr
@@ -234,13 +272,14 @@ def process_dementia_subject(
 
 def preprocess_dementia_subjects(
     raw_dir: Path = RAW_ON004504_DIR,
-    processed_dir: Path = DEMENTIA_PROCESSED_DIR,
+    processed_dir: Path | None = None,
     mode: str = "binary",
     limit: int | None = None,
     notch_freq: float | None = DEMENTIA_NOTCH_FREQ,
-    live_clips_path: Path = DEMENTIA_LIVE_CLIPS_PATH,
+    live_clips_path: Path | None = None,
+    montage: str = "full",
 ) -> list[Path]:
-    """Stream-preprocess downloaded .set recordings into data/processed/dementia/."""
+    """Stream-preprocess downloaded .set recordings into processed dementia dir."""
     allowed = {"A", "C"} if mode == "binary" else {"A", "F", "C"}
     participants = _read_participants_metadata(raw_dir, allowed_groups=allowed)
 
@@ -260,7 +299,17 @@ def preprocess_dementia_subjects(
             "Run main.py --task dementia --download first."
         )
 
-    # Pick one CN, one AD, and (if multiclass) one FTD subject from tail for live_clips.npz
+    target_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_dementia_processed_dir(montage)
+    )
+    target_clips = (
+        Path(live_clips_path)
+        if live_clips_path is not None
+        else get_dementia_live_clips_path(montage)
+    )
+
     cn_clip_pid = next(
         (r["participant_id"] for r, _ in reversed(available) if r["Group"] == "C"),
         None,
@@ -290,9 +339,10 @@ def preprocess_dementia_subjects(
             group=group,
             mmse=mmse,
             set_path=set_path,
-            processed_dir=processed_dir,
+            processed_dir=target_dir,
             notch_freq=notch_freq,
             capture_clip_windows=want_clip,
+            montage=montage,
         )
         saved_paths.append(out_path)
         if pid == cn_clip_pid and clip_arr is not None:
@@ -302,12 +352,17 @@ def preprocess_dementia_subjects(
         if pid == ftd_clip_pid and clip_arr is not None:
             ftd_clip = clip_arr
 
+    canonical_channels = (
+        list(HEADSET_8CH_ELECTRODES)
+        if montage == "8ch"
+        else list(DEMENTIA_CHANNELS_10_20)
+    )
     if cn_clip is not None or ad_clip is not None or ftd_clip is not None:
-        live_clips_path = Path(live_clips_path)
-        live_clips_path.parent.mkdir(parents=True, exist_ok=True)
+        target_clips.parent.mkdir(parents=True, exist_ok=True)
         clip_payload: dict[str, np.ndarray] = {
             "fs": np.array(DEMENTIA_TARGET_FS, dtype=np.float64),
-            "ch_names": np.array(DEMENTIA_CHANNELS_10_20),
+            "ch_names": np.array(canonical_channels),
+            "montage": np.array(montage),
         }
         if cn_clip is not None:
             clip_payload["cn_X"] = cn_clip
@@ -318,7 +373,7 @@ def preprocess_dementia_subjects(
         if ftd_clip is not None:
             clip_payload["ftd_X"] = ftd_clip
             clip_payload["ftd_subject_id"] = np.array(ftd_clip_pid or "sub-ftd")
-        np.savez_compressed(live_clips_path, **clip_payload)
+        np.savez_compressed(target_clips, **clip_payload)
 
     return saved_paths
 

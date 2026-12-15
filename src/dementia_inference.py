@@ -31,19 +31,22 @@ def load_dementia_model_bundle(
     model_path: Path | None = None,
     mode: str = "binary",
     model_type: str = "logreg",
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Load and cache a trained dementia model bundle from disk."""
     target_path = (
         Path(model_path)
         if model_path is not None
-        else resolve_existing_dementia_model_path(mode=mode, model_type=model_type)
+        else resolve_existing_dementia_model_path(
+            mode=mode, model_type=model_type, montage=montage
+        )
     )
     resolved = target_path.resolve()
     if resolved not in _DEMENTIA_MODEL_CACHE:
         if not resolved.exists():
             raise FileNotFoundError(
                 f"Dementia model not found: {resolved}. "
-                f"Run --task dementia --train --mode {mode} --model {model_type} first."
+                f"Run --task dementia --train --mode {mode} --model {model_type} --montage {montage} first."
             )
         _DEMENTIA_MODEL_CACHE[resolved] = joblib.load(resolved)
     return _DEMENTIA_MODEL_CACHE[resolved]

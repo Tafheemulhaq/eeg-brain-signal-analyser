@@ -35,7 +35,6 @@ from src.config import (
     DEMENTIA_MODEL_PATH,
     DEMENTIA_MULTICLASS_MIN_CONFIDENCE,
     DEMENTIA_NOTCH_FREQ,
-    DEMENTIA_PROCESSED_DIR,
     DEMENTIA_TARGET_FS,
     DEMENTIA_TEST_SIZE,
     DEMENTIA_WINDOW_SEC,
@@ -43,16 +42,21 @@ from src.config import (
     RANDOM_STATE,
 )
 from src.dementia_features import get_dementia_feature_names
-from src.dementia_loader import load_dementia_dataset
+from src.dementia_loader import get_dementia_processed_dir, load_dementia_dataset
 
 
 def get_dementia_model_path(
     mode: str = "binary",
     model_type: str = "logreg",
+    montage: str = "full",
     models_dir: Path = MODELS_DIR,
 ) -> Path:
-    """Return canonical artifact path models/dementia_<mode>_<model>.joblib."""
-    return Path(models_dir) / f"dementia_{mode}_{model_type}.joblib"
+    """Return canonical artifact path for full or 8ch dementia models."""
+    if montage == "8ch":
+        return Path(models_dir) / f"dementia_{mode}_{model_type}_8ch.joblib"
+    if montage == "full":
+        return Path(models_dir) / f"dementia_{mode}_{model_type}.joblib"
+    raise ValueError(f"Unsupported montage '{montage}'. Choose 'full' or '8ch'.")
 
 
 def build_dementia_classifier(
@@ -466,26 +470,33 @@ def _build_subject_cv_splits(
 
 
 def run_dementia_cv(
-    processed_dir: Path = DEMENTIA_PROCESSED_DIR,
+    processed_dir: Path | None = None,
     mode: str = "binary",
     model_type: str = "logreg",
     n_splits: int = DEMENTIA_CV_FOLDS,
     loso: bool = False,
     n_estimators: int = 300,
     random_state: int = RANDOM_STATE,
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Run strict subject-grouped StratifiedGroupKFold or LOSO CV for rf or logreg."""
+    resolved_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_dementia_processed_dir(montage)
+    )
     if model_type == "compare":
         return compare_dementia_models(
-            processed_dir=processed_dir,
+            processed_dir=resolved_dir,
             mode=mode,
             n_splits=n_splits,
             loso=loso,
             n_estimators=n_estimators,
             random_state=random_state,
+            montage=montage,
         )
 
-    dataset = load_dementia_dataset(processed_dir=processed_dir, mode=mode)
+    dataset = load_dementia_dataset(processed_dir=resolved_dir, mode=mode)
     x_feat: np.ndarray = dataset["X_feat"]  # type: ignore[assignment]
     y_all: np.ndarray = dataset["y"]  # type: ignore[assignment]
     groups: np.ndarray = dataset["groups"]  # type: ignore[assignment]
@@ -507,19 +518,26 @@ def run_dementia_cv(
         random_state=random_state,
     )
     metrics["cv_name"] = cv_name
+    metrics["montage"] = montage
     return metrics
 
 
 def compare_dementia_models(
-    processed_dir: Path = DEMENTIA_PROCESSED_DIR,
+    processed_dir: Path | None = None,
     mode: str = "binary",
     n_splits: int = DEMENTIA_CV_FOLDS,
     loso: bool = False,
     n_estimators: int = 300,
     random_state: int = RANDOM_STATE,
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Benchmark RF, Window L2 LogReg, and Subject-Mean L2 LogReg on identical folds."""
-    dataset = load_dementia_dataset(processed_dir=processed_dir, mode=mode)
+    resolved_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_dementia_processed_dir(montage)
+    )
+    dataset = load_dementia_dataset(processed_dir=resolved_dir, mode=mode)
     x_feat: np.ndarray = dataset["X_feat"]  # type: ignore[assignment]
     y_all: np.ndarray = dataset["y"]  # type: ignore[assignment]
     groups: np.ndarray = dataset["groups"]  # type: ignore[assignment]
@@ -548,6 +566,7 @@ def compare_dementia_models(
         "is_comparison": True,
         "cv_name": cv_name,
         "mode": mode,
+        "montage": montage,
         "class_names": class_names,
         "n_subjects": len(subj_labels),
         "n_windows": len(y_all),
@@ -556,13 +575,14 @@ def compare_dementia_models(
 
 
 def train_dementia_model(
-    processed_dir: Path = DEMENTIA_PROCESSED_DIR,
+    processed_dir: Path | None = None,
     model_path: Path | None = None,
     mode: str = "binary",
     model_type: str = "logreg",
     test_size: float = DEMENTIA_TEST_SIZE,
     n_estimators: int = 300,
     random_state: int = RANDOM_STATE,
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Train on deterministic 80/20 subject-stratified split and save joblib bundle."""
     if model_type not in {"rf", "logreg"}:
@@ -570,7 +590,12 @@ def train_dementia_model(
             f"train_dementia_model supports 'rf' or 'logreg', got '{model_type}'."
         )
 
-    dataset = load_dementia_dataset(processed_dir=processed_dir, mode=mode)
+    resolved_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_dementia_processed_dir(montage)
+    )
+    dataset = load_dementia_dataset(processed_dir=resolved_dir, mode=mode)
     x_feat: np.ndarray = dataset["X_feat"]  # type: ignore[assignment]
     y_all: np.ndarray = dataset["y"]  # type: ignore[assignment]
     groups: np.ndarray = dataset["groups"]  # type: ignore[assignment]
@@ -620,8 +645,9 @@ def train_dementia_model(
 
     bundle: dict[str, Any] = {
         "model": clf,
-        "model_name": f"dementia_{model_type}",
+        "model_name": f"dementia_{model_type}" if montage == "full" else f"dementia_{model_type}_8ch",
         "model_type": model_type,
+        "montage": montage,
         "tuned_C": best_c,
         "mode": mode,
         "class_names": class_names,
@@ -641,7 +667,7 @@ def train_dementia_model(
     resolved_path = (
         Path(model_path)
         if model_path is not None
-        else get_dementia_model_path(mode=mode, model_type=model_type)
+        else get_dementia_model_path(mode=mode, model_type=model_type, montage=montage)
     )
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(bundle, resolved_path)
@@ -651,13 +677,14 @@ def train_dementia_model(
 def resolve_existing_dementia_model_path(
     mode: str = "binary",
     model_type: str = "logreg",
+    montage: str = "full",
     models_dir: Path = MODELS_DIR,
 ) -> Path:
-    """Resolve models/dementia_<mode>_<model>.joblib with graceful fallbacks."""
+    """Resolve models/dementia_<mode>_<model>[_8ch].joblib safely."""
     candidate = get_dementia_model_path(
-        mode=mode, model_type=model_type, models_dir=models_dir
+        mode=mode, model_type=model_type, montage=montage, models_dir=models_dir
     )
-    if candidate.exists():
+    if candidate.exists() or montage == "8ch":
         return candidate
     if DEMENTIA_MODEL_PATH.exists():
         return DEMENTIA_MODEL_PATH
@@ -665,21 +692,29 @@ def resolve_existing_dementia_model_path(
 
 
 def evaluate_dementia_model(
-    processed_dir: Path = DEMENTIA_PROCESSED_DIR,
+    processed_dir: Path | None = None,
     model_path: Path | None = None,
     mode: str = "binary",
     model_type: str = "logreg",
+    montage: str = "full",
 ) -> dict[str, Any]:
     """Evaluate saved dementia model strictly on its held-out test subjects."""
+    resolved_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else get_dementia_processed_dir(montage)
+    )
     resolved_path = (
         Path(model_path)
         if model_path is not None
-        else resolve_existing_dementia_model_path(mode=mode, model_type=model_type)
+        else resolve_existing_dementia_model_path(
+            mode=mode, model_type=model_type, montage=montage
+        )
     )
     if not resolved_path.exists():
         raise FileNotFoundError(
             f"Trained dementia model not found at {resolved_path}. "
-            f"Run --task dementia --train --mode {mode} --model {model_type} first."
+            f"Run --task dementia --train --mode {mode} --model {model_type} --montage {montage} first."
         )
 
     bundle = joblib.load(resolved_path)
@@ -692,7 +727,7 @@ def evaluate_dementia_model(
     if not train_subject_ids.isdisjoint(set(test_subject_ids)):
         raise AssertionError("Subject overlap detected in saved model metadata!")
 
-    dataset = load_dementia_dataset(processed_dir=processed_dir, mode=bundle_mode)
+    dataset = load_dementia_dataset(processed_dir=resolved_dir, mode=bundle_mode)
     x_feat: np.ndarray = dataset["X_feat"]  # type: ignore[assignment]
     y_all: np.ndarray = dataset["y"]  # type: ignore[assignment]
     groups: np.ndarray = dataset["groups"]  # type: ignore[assignment]
@@ -700,7 +735,7 @@ def evaluate_dementia_model(
     test_mask = np.isin(groups, test_subject_ids)
     if not np.any(test_mask):
         raise RuntimeError(
-            f"None of the held-out test subjects {test_subject_ids} found in {processed_dir}."
+            f"None of the held-out test subjects {test_subject_ids} found in {resolved_dir}."
         )
 
     raw_probs = clf.predict_proba(x_feat[test_mask])
@@ -715,4 +750,5 @@ def evaluate_dementia_model(
     )
     metrics["model_type"] = str(bundle.get("model_type", model_type))
     metrics["model_path"] = str(resolved_path)
+    metrics["montage"] = str(bundle.get("montage", montage))
     return metrics

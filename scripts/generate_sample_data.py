@@ -61,6 +61,7 @@ def generate_sample_dataset(
     processed_dir: Path | None = None,
     windows_per_class: int = 20,
     seed: int | None = None,
+    montage: str = "full",
 ) -> list[Path]:
     """Generate compact continuous feature .npz files with causal rel_log_rms."""
     _ensure_project_root()
@@ -72,6 +73,8 @@ def generate_sample_dataset(
         NOTCH_FREQ,
         PROCESSED_DIR,
         RANDOM_STATE,
+        SEIZURE_8CH_BIPOLAR_CHANNELS,
+        SEIZURE_8CH_PROCESSED_DIR,
         TARGET_FS,
         TEST_SUBJECTS,
         TRAIN_NON_SEIZURE_RATIO,
@@ -84,9 +87,13 @@ def generate_sample_dataset(
     )
     from src.preprocess import preprocess_window_with_filtered
 
+    channel_list = (
+        SEIZURE_8CH_BIPOLAR_CHANNELS if montage == "8ch" else COMMON_BIPOLAR_CHANNELS
+    )
+    default_dir = SEIZURE_8CH_PROCESSED_DIR if montage == "8ch" else PROCESSED_DIR
     target_subjects = subjects if subjects is not None else ALL_SUBJECTS
     test_set = set(TEST_SUBJECTS)
-    out_dir = Path(processed_dir) if processed_dir is not None else PROCESSED_DIR
+    out_dir = Path(processed_dir) if processed_dir is not None else default_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     run_seed = seed if seed is not None else RANDOM_STATE
     saved_paths: list[Path] = []
@@ -111,7 +118,7 @@ def generate_sample_dataset(
             win_seed = run_seed + sub_idx * 5000 + w_idx
             raw_win = generate_synthetic_window(
                 is_seizure=bool(label_val),
-                n_channels=len(COMMON_BIPOLAR_CHANNELS),
+                n_channels=len(channel_list),
                 fs=NATIVE_FS,
                 duration_sec=WINDOW_SEC,
                 seed=win_seed,
@@ -148,9 +155,10 @@ def generate_sample_dataset(
             "y": y_arr,
             "in_buffer": np.array(in_buffer, dtype=bool),
             "fs": np.array(TARGET_FS, dtype=np.int64),
-            "n_channels": np.array(len(COMMON_BIPOLAR_CHANNELS), dtype=np.int64),
+            "n_channels": np.array(len(channel_list), dtype=np.int64),
+            "montage": np.array(montage),
             "subject": np.array(subject),
-            "channels": np.array(COMMON_BIPOLAR_CHANNELS),
+            "channels": np.array(channel_list),
             "safe_hours": np.array(safe_hours, dtype=np.float64),
             "is_continuous": np.array(True),
             "recording_ids": np.array([rec_name] * len(y_arr)),
@@ -169,7 +177,7 @@ def generate_sample_dataset(
             warmup_arr = (
                 np.stack(log_rms_history[warmup_start:clip_start], axis=0)
                 if clip_start > warmup_start
-                else np.empty((0, len(COMMON_BIPOLAR_CHANNELS)), dtype=np.float32)
+                else np.empty((0, len(channel_list)), dtype=np.float32)
             )
             payload["live_clip_X"] = np.stack(raw_clips[clip_start:clip_end], axis=0)
             payload["live_clip_y"] = y_arr[clip_start:clip_end]

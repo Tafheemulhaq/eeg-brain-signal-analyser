@@ -7,8 +7,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_CHBMIT_DIR = DATA_DIR / "raw" / "chbmit"
 PROCESSED_DIR = DATA_DIR / "processed"
+SEIZURE_8CH_PROCESSED_DIR = PROCESSED_DIR / "seizure_8ch"
 MODELS_DIR = PROJECT_ROOT / "models"
 DEFAULT_MODEL_PATH = MODELS_DIR / "seizure_rf.joblib"
+SEIZURE_8CH_MODEL_PATH = MODELS_DIR / "seizure_rf_8ch.joblib"
 
 # Signal acquisition & resampling parameters
 NATIVE_FS = 256  # Hz (CHB-MIT native sampling rate)
@@ -85,7 +87,9 @@ CHBMIT_BASE_URL = "https://physionet.org/files/chbmit/1.0.0"
 # Resting-state Dementia / Alzheimer's (NEMAR on004504 / ds004504) configuration
 RAW_ON004504_DIR = DATA_DIR / "raw" / "on004504"
 DEMENTIA_PROCESSED_DIR = PROCESSED_DIR / "dementia"
+DEMENTIA_8CH_PROCESSED_DIR = PROCESSED_DIR / "dementia_8ch"
 DEMENTIA_LIVE_CLIPS_PATH = DEMENTIA_PROCESSED_DIR / "live_clips.npz"
+DEMENTIA_8CH_LIVE_CLIPS_PATH = DEMENTIA_8CH_PROCESSED_DIR / "live_clips.npz"
 DEMENTIA_MODEL_PATH = MODELS_DIR / "dementia_rf.joblib"
 ON004504_BASE_URL = "https://data.nemar.org/on004504/latest"
 
@@ -147,6 +151,19 @@ DEMENTIA_ASYMMETRY_PAIRS = (
     ("P3", "P4"),
     ("O1", "O2"),
 )
+
+# Shared 8-channel 10-20 headset montage (referenced to A1/A2)
+HEADSET_8CH_ELECTRODES = ["F3", "F4", "C3", "C4", "T3", "T4", "O1", "O2"]
+SEIZURE_8CH_BIPOLAR_CHANNELS = [
+    "F3-C3",
+    "F4-C4",
+    "C3-O1",
+    "C4-O2",
+    "T7-O1",
+    "T8-O2",
+    "F3-T7",
+    "F4-T8",
+]
 
 DEMENTIA_BINARY_GROUPS = {"C": 0, "A": 1}
 DEMENTIA_MULTICLASS_GROUPS = {"C": 0, "A": 1, "F": 2}
